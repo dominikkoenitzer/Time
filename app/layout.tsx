@@ -76,7 +76,7 @@ const structuredData = {
   author: {
     "@type": "Person",
     name: "dominikkoenitzer",
-    url: "https://portfolio-izanagi.vercel.app",
+    url: "https://github.com/dominikkoenitzer",
   },
 }
 
