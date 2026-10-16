@@ -12,7 +12,7 @@ Time shows the precise, server-corrected current time, synchronized the same way
 
 **Live:** [time-izanagi.vercel.app](https://time-izanagi.vercel.app)
 
-<img src="docs/screenshot.png" alt="Time: the synchronized clock" width="880" />
+<img src="docs/screenshot.jpg" alt="Time: the synchronized clock" width="880" />
 
 ---
 
