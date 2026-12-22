@@ -12,7 +12,7 @@ body:
     attributes:
       label: What happened?
       description: A clear description of the bug, and what you expected instead.
-      placeholder: When I open /europe/zurich, the clock shows…
+      placeholder: When I open the clock, it shows…
     validations:
       required: true
 
@@ -33,7 +33,7 @@ body:
     attributes:
       label: Page or timezone
       description: The URL or timezone where it happens, if relevant.
-      placeholder: https://time-izanagi.vercel.app/tokyo
+      placeholder: https://time-izanagi.vercel.app/
     validations:
       required: false
 
