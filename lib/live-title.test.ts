@@ -9,17 +9,16 @@ vi.mock("react", () => ({ useEffect: (effect: () => void) => effect() }))
 vi.mock("@/hooks/use-now", () => ({ useNow: () => clock.now }))
 
 describe("LiveTitle", () => {
-  const zone = process.env.TZ
   const page = { title: "Time" }
 
   beforeEach(() => {
-    process.env.TZ = "Europe/Zurich"
+    vi.stubEnv("TZ", "Europe/Zurich")
     page.title = "Time"
     vi.stubGlobal("document", page)
   })
 
   afterEach(() => {
-    process.env.TZ = zone
+    vi.unstubAllEnvs()
     vi.unstubAllGlobals()
   })
 

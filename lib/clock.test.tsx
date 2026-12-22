@@ -25,17 +25,15 @@ vi.mock("react", async (importOriginal) => {
 })
 
 describe("the clock face", () => {
-  const zone = process.env.TZ
-
   beforeAll(() => {
-    process.env.TZ = "Europe/Zurich"
+    vi.stubEnv("TZ", "Europe/Zurich")
     vi.useFakeTimers({ toFake: ["Date"] })
     vi.setSystemTime(Date.UTC(2030, 0, 1))
     vi.stubGlobal("window", { matchMedia: () => ({ matches: true }) })
   })
 
   afterAll(() => {
-    process.env.TZ = zone
+    vi.unstubAllEnvs()
     vi.useRealTimers()
     vi.unstubAllGlobals()
   })
