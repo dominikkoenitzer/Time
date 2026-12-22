@@ -733,7 +733,7 @@ describe("getServerTime from an NTP reply", () => {
     packet.writeUInt32BE(((ms % 1000) / 1000) * 2 ** 32, at + 4)
   }
 
-  // A server 1.5 s ahead of the host that holds the request for 750ms.
+  // The server stamps the request in at +1.5 s and out at +2.25 s by its own clock.
   function ntpReply({
     leap = 0,
     mode = 4,
