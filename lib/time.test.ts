@@ -135,6 +135,40 @@ describe("the sync against /api/time", () => {
     expect(sync.getDeviceClock()).toEqual({ offsetMs: 5000, errorMs: 0 })
   })
 
+  it("takes half the round trip as the most the offset can be off by", async () => {
+    // 20ms out, stamped, 20ms back.
+    const sync = await startSync(async () => {
+      await new Promise((done) => setTimeout(done, 20))
+      const now = Date.now() + 5000
+      await new Promise((done) => setTimeout(done, 20))
+      return Response.json({ now })
+    })
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(sync.getDeviceClock()).toEqual({ offsetMs: 5000, errorMs: 20 })
+  })
+
+  it("tells subscribers about each measurement until they leave", async () => {
+    vi.stubGlobal("fetch", ahead)
+    const sync = await import("./clock-sync")
+    const listener = vi.fn()
+    const unsubscribe = sync.subscribeDeviceClock(listener)
+    sync.ensureClockSync()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(listener).toHaveBeenCalledTimes(1)
+
+    unsubscribe()
+    vi.setSystemTime(Date.now() + 60_000)
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(listener).toHaveBeenCalledTimes(1)
+  })
+
+  it("tries again half a minute after every request failed", async () => {
+    const sync = await startSync(lost, lost, lost, lost, lost, ahead)
+    expect(sync.getDeviceClock()).toBeNull()
+    await vi.advanceTimersByTimeAsync(35_000)
+    expect(sync.correctedNowMs()).toBe(Date.now() + 5000)
+  })
+
   it.each([
     ["an error reply in JSON", reply({ error: "Bad gateway" }, 502)],
     ["an error reply that carries a time", reply({ now: 0 }, 500)],
@@ -267,6 +301,69 @@ describe("the sync in the browser", () => {
   afterEach(() => {
     vi.unstubAllGlobals()
     vi.useRealTimers()
+  })
+
+  it("starts one sync however many clocks ask for it", async () => {
+    const sync = await startSync()
+    sync.ensureClockSync()
+    await vi.advanceTimersByTimeAsync(60_000)
+
+    expect(requests).toBe(5)
+  })
+
+  it("measures once after the device clock is stepped", async () => {
+    const sync = await startSync()
+    vi.setSystemTime(Date.now() + 60_000)
+    await vi.advanceTimersByTimeAsync(60_000)
+
+    expect(requests).toBe(10)
+    expect(Math.abs(sync.correctedNowMs() - trueNow())).toBeLessThan(1)
+  })
+
+  it("measures again when the device clock is stepped during a measurement", async () => {
+    // Each request takes 6s and the server stamps it halfway.
+    vi.stubGlobal("fetch", async () => {
+      await new Promise((done) => setTimeout(done, 3000))
+      const now = trueNow()
+      await new Promise((done) => setTimeout(done, 3000))
+      return Response.json({ now })
+    })
+    const sync = await startSync()
+    await vi.advanceTimersByTimeAsync(7000)
+
+    vi.setSystemTime(Date.now() + 60_000)
+    await vi.advanceTimersByTimeAsync(100_000)
+
+    expect(Math.abs(sync.correctedNowMs() - trueNow())).toBeLessThan(1)
+  })
+
+  it("measures at once when a page whose sync failed is shown", async () => {
+    let fail = true
+    vi.stubGlobal("fetch", async () => {
+      requests++
+      if (fail) throw new TypeError("Failed to fetch")
+      return Response.json({ now: trueNow() })
+    })
+    const sync = await startSync()
+    fail = false
+    await vi.advanceTimersByTimeAsync(10_000)
+
+    hideAndShow()
+    await vi.advanceTimersByTimeAsync(0)
+
+    expect(requests).toBe(10)
+    expect(Math.abs(sync.correctedNowMs() - trueNow())).toBeLessThan(1)
+  })
+
+  it("does not measure when the page is being hidden", async () => {
+    await startSync()
+    visibility = "hidden"
+    await vi.advanceTimersByTimeAsync(6 * 60_000)
+
+    onVisibilityChange()
+    await vi.advanceTimersByTimeAsync(0)
+
+    expect(requests).toBe(5)
   })
 
   it("measures a slow first load once", async () => {
@@ -502,6 +599,7 @@ describe("formatDeviceOffset: the caption under the face", () => {
   it("rounds the margin up, never down to zero", () => {
     expect(formatDeviceOffset(3130, 0.4)).toBe("Device 3.13 s behind ±0.01 s")
     expect(formatDeviceOffset(3130, 11)).toBe("Device 3.13 s behind ±0.02 s")
+    expect(formatDeviceOffset(5, 0)).toBe("Device exact ±0.01 s")
   })
 
   it("prints a large margin no smaller than the one it judges by", () => {
@@ -578,7 +676,33 @@ describe("getServerTime after a failed lookup", () => {
     await getServerTime()
     await getServerTime()
     later(29_000)
-    expect((await getServerTime()).source).toBe("uncorrected")
+    const time = await getServerTime()
+    expect(time.source).toBe("uncorrected")
+    expect(time.now).toBe(Date.now())
+    expect(fetch).toHaveBeenCalledTimes(1)
+  })
+
+  it("takes the midpoint of the HTTP round trip", async () => {
+    // 100ms round trip, and the stamp is 1.5 s ahead of the host at its midpoint.
+    vi.stubGlobal("fetch", async () => {
+      const sent = Date.now()
+      later(100)
+      return new Response(`ts=${(sent + 50 + 1500) / 1000}\n`)
+    })
+    const { getServerTime } = await import("./server-time")
+
+    const time = await getServerTime()
+    expect(time.offsetMs).toBe(1500)
+    expect(time.rttMs).toBe(100)
+    expect(time.now).toBe(Date.now() + 1500)
+  })
+
+  it("asks the sources once for requests that arrive together", async () => {
+    const fetch = vi.fn().mockImplementation(answer)
+    vi.stubGlobal("fetch", fetch)
+    const { getServerTime } = await import("./server-time")
+
+    await Promise.all([getServerTime(), getServerTime()])
     expect(fetch).toHaveBeenCalledTimes(1)
   })
 
@@ -594,5 +718,146 @@ describe("getServerTime after a failed lookup", () => {
     later(60_000)
     await getServerTime()
     expect(fetch).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe("getServerTime from an NTP reply", () => {
+  const start = Date.UTC(2026, 0, 1)
+  let reply: Buffer | null = null
+
+  const later = (ms: number) => vi.setSystemTime(Date.now() + ms)
+
+  // Unix ms written as a 64-bit NTP timestamp.
+  function stamp(packet: Buffer, at: number, ms: number) {
+    packet.writeUInt32BE(Math.floor(ms / 1000) + 2_208_988_800, at)
+    packet.writeUInt32BE(((ms % 1000) / 1000) * 2 ** 32, at + 4)
+  }
+
+  // A server 1.5 s ahead of the host that holds the request for 750ms.
+  function ntpReply({
+    leap = 0,
+    mode = 4,
+    stratum = 1,
+    transmit = start + 2250,
+    length = 48,
+  } = {}) {
+    const packet = Buffer.alloc(48)
+    packet[0] = (leap << 6) | (4 << 3) | mode
+    packet[1] = stratum
+    stamp(packet, 32, start + 1500)
+    if (transmit) stamp(packet, 40, transmit)
+    return packet.subarray(0, length)
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] })
+    vi.setSystemTime(start)
+    vi.resetModules()
+    reply = ntpReply()
+    vi.stubGlobal("fetch", async () => new Response(`ts=${start / 1000}\n`))
+    // Only the first server answers: the lookup takes 10ms, the reply 1 s.
+    vi.doMock("node:dgram", () => ({
+      default: {
+        createSocket: () => {
+          let onMessage: (msg: Buffer) => void = () => {}
+          return {
+            once: (event: string, listener: (msg: Buffer) => void) => {
+              if (event === "message") onMessage = listener
+            },
+            close: () => {},
+            send: (...args: unknown[]) => {
+              const sent = args[3] as (err: Error | null) => void
+              if (args[2] !== "time.cloudflare.com") {
+                sent(new Error("blocked"))
+                return
+              }
+              later(10)
+              sent(null)
+              const answer = reply
+              if (!answer) return
+              queueMicrotask(() => {
+                later(1000)
+                onMessage(answer)
+              })
+            },
+          }
+        },
+      },
+    }))
+  })
+
+  afterEach(() => {
+    vi.doUnmock("node:dgram")
+    vi.unstubAllGlobals()
+    vi.useRealTimers()
+  })
+
+  it("corrects the host clock by the four-stamp offset", async () => {
+    const { getServerTime } = await import("./server-time")
+
+    // ((1500 - 10) + (2250 - 1010)) / 2, and 1000 - 750 on the wire.
+    expect(await getServerTime()).toEqual({
+      now: Date.now() + 1365,
+      offsetMs: 1365,
+      rttMs: 250,
+      source: "ntp:time.cloudflare.com",
+    })
+  })
+
+  it.each([
+    ["an alarm leap indicator", { leap: 3 }],
+    ["a reply that is not from a server", { mode: 3 }],
+    ["a Kiss-o'-Death", { stratum: 0 }],
+    ["an unsynchronised stratum", { stratum: 16 }],
+    ["an empty transmit stamp", { transmit: 0 }],
+    ["a short packet", { length: 44 }],
+  ])("falls back to HTTP on %s", async (_name, fields) => {
+    reply = ntpReply(fields)
+    const { getServerTime } = await import("./server-time")
+
+    expect((await getServerTime()).source).toBe("http:cloudflare")
+  })
+
+  it("stops waiting for NTP after 800ms", async () => {
+    reply = null
+    const { getServerTime } = await import("./server-time")
+
+    let source = ""
+    void getServerTime().then((time) => (source = time.source))
+    await vi.advanceTimersByTimeAsync(800)
+    expect(source).toBe("http:cloudflare")
+  })
+})
+
+describe("GET /api/time", () => {
+  const time = {
+    now: Date.UTC(2026, 0, 1),
+    offsetMs: 1365,
+    rttMs: 250,
+    source: "ntp:time.cloudflare.com",
+  }
+
+  beforeEach(() => {
+    vi.resetModules()
+    vi.doMock("./server-time", () => ({ getServerTime: async () => time }))
+  })
+
+  afterEach(() => {
+    vi.doUnmock("./server-time")
+  })
+
+  it("answers with the server time and lets nothing cache it", async () => {
+    const { GET } = await import("../app/api/time/route")
+    const response = await GET()
+
+    expect(await response.json()).toEqual(time)
+    expect(response.headers.get("Cache-Control")).toBe("no-store")
+  })
+
+  it("runs on every request, on the runtime that can send UDP", async () => {
+    const route = await import("../app/api/time/route")
+
+    expect(route.dynamic).toBe("force-dynamic")
+    expect(route.runtime).toBe("nodejs")
   })
 })
