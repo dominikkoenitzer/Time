@@ -629,7 +629,9 @@ describe("getServerTime after a failed lookup", () => {
   const answer = async () => new Response(`ts=${(Date.now() + 1500) / 1000}\n`)
 
   beforeEach(() => {
-    vi.useFakeTimers({ toFake: ["Date"] })
+    vi.useFakeTimers({ toFake: ["Date", "performance"] })
+    // The host has been up an hour, so its monotonic clock is not at zero.
+    vi.advanceTimersByTime(60 * 60_000)
     vi.setSystemTime(Date.UTC(2026, 0, 1))
     vi.resetModules()
     // Every NTP query fails at once, as it does where UDP is blocked.
@@ -651,7 +653,8 @@ describe("getServerTime after a failed lookup", () => {
     vi.useRealTimers()
   })
 
-  const later = (ms: number) => vi.setSystemTime(Date.now() + ms)
+  // Time passing moves the monotonic clock too; moving only Date is a clock step.
+  const later = (ms: number) => vi.advanceTimersByTime(ms)
 
   it("tries again soon instead of serving the host clock for minutes", async () => {
     const fetch = vi
@@ -859,5 +862,98 @@ describe("GET /api/time", () => {
 
     expect(route.dynamic).toBe("force-dynamic")
     expect(route.runtime).toBe("nodejs")
+  })
+})
+
+describe("getServerTime across a host clock step", () => {
+  // The HTTP source answers with true time, this far ahead of the host clock.
+  let hostBehindMs = 0
+  const answer = async () =>
+    new Response(`ts=${(Date.now() + hostBehindMs) / 1000}\n`)
+
+  /** An NTP server's reply stamped at true time `ms`. */
+  const ntpReply = (ms: number) => {
+    const msg = Buffer.alloc(48)
+    msg[0] = 0x24 // LI = 0, VN = 4, Mode = 4 (server)
+    msg[1] = 1 // stratum 1
+    for (const at of [32, 40]) {
+      msg.writeUInt32BE(Math.floor(ms / 1000) + 2_208_988_800, at)
+      msg.writeUInt32BE(((ms % 1000) / 1000) * 2 ** 32, at + 4)
+    }
+    return msg
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date", "performance"] })
+    vi.advanceTimersByTime(60 * 60_000)
+    vi.setSystemTime(Date.UTC(2026, 0, 1))
+    vi.resetModules()
+    vi.doMock("node:dgram", () => ({
+      default: {
+        createSocket: () => ({
+          once: () => {},
+          close: () => {},
+          send: (...args: unknown[]) =>
+            (args[3] as (err: Error) => void)(new Error("blocked")),
+        }),
+      },
+    }))
+    vi.stubGlobal("fetch", vi.fn().mockImplementation(answer))
+  })
+
+  afterEach(() => {
+    vi.doUnmock("node:dgram")
+    vi.unstubAllGlobals()
+    vi.useRealTimers()
+  })
+
+  it("re-measures when the host's time service steps its clock forward", async () => {
+    hostBehindMs = 3000
+    const { getServerTime } = await import("./server-time")
+    expect((await getServerTime()).now).toBe(Date.now() + 3000)
+
+    // A minute on, the host's own time service steps it to true time.
+    vi.advanceTimersByTime(60_000)
+    vi.setSystemTime(Date.now() + 3000)
+    hostBehindMs = 0
+    expect((await getServerTime()).now).toBe(Date.now())
+  })
+
+  it("re-measures when the host clock is stepped back", async () => {
+    hostBehindMs = -3000
+    const { getServerTime } = await import("./server-time")
+    expect((await getServerTime()).now).toBe(Date.now() - 3000)
+
+    vi.advanceTimersByTime(60_000)
+    vi.setSystemTime(Date.now() - 3000)
+    hostBehindMs = 0
+    expect((await getServerTime()).now).toBe(Date.now())
+  })
+
+  it("keeps an NTP measurement while the host clock runs steadily", async () => {
+    const createSocket = vi.fn(() => {
+      let onMessage: (msg: Buffer) => void = () => {}
+      return {
+        once: (event: string, cb: (msg: Buffer) => void) => {
+          if (event === "message") onMessage = cb
+        },
+        close: () => {},
+        send: (...args: unknown[]) => {
+          ;(args[3] as (err: Error | null) => void)(null)
+          onMessage(ntpReply(Date.now() + 3000))
+        },
+      }
+    })
+    vi.doMock("node:dgram", () => ({ default: { createSocket } }))
+    const { getServerTime } = await import("./server-time")
+
+    const first = await getServerTime()
+    expect(first.source).toMatch(/^ntp:/)
+    expect(first.offsetMs).toBe(3000)
+    const queries = createSocket.mock.calls.length
+
+    vi.advanceTimersByTime(4 * 60_000)
+    expect((await getServerTime()).now).toBe(Date.now() + 3000)
+    expect(createSocket).toHaveBeenCalledTimes(queries)
   })
 })
