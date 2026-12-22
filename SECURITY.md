@@ -20,6 +20,6 @@ Please include:
 
 ## Scope
 
-This is a static, client-rendered website. It has a single server endpoint (`/api/time`) that returns the server's current time and nothing else; it stores no accounts and no personal data on a server, and nothing in the visitor's browser either.
+This is a static, client-rendered website. It has a single server endpoint (`/api/time`) that returns the server's current time, with the offset, round trip and source it was measured with (source `uncorrected`, offset and round trip 0, when no time server answers), and nothing else; it stores no accounts and no personal data on a server, and nothing in the visitor's browser either.
 
 Reports most relevant to this project include cross-site scripting, content-injection, dependency vulnerabilities, and anything that could mislead a visitor about the displayed time.

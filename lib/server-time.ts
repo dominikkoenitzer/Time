@@ -29,6 +29,9 @@ const REFRESH_AFTER_MS = 5 * 60_000
 // After a failed lookup the host clock is served this long before the next try.
 const RETRY_AFTER_FAILURE_MS = 30_000
 
+// Wall and monotonic time apart by more than this since a measurement means the host clock was stepped.
+const STEP_TOLERANCE_MS = 1000
+
 // Seconds between the NTP epoch (1900-01-01) and the Unix epoch (1970-01-01).
 const NTP_UNIX_EPOCH_DIFF = 2_208_988_800
 
@@ -47,17 +50,23 @@ interface Offset {
   offsetMs: number
   rttMs: number
   at: number
+  mono: number
   source: string
 }
 
 let cached: Offset | null = null
 let inFlight: Promise<Offset> | null = null
 
-/** Read a 64-bit NTP timestamp (seconds + 32-bit fraction) as Unix ms. */
-function readNtpTimestamp(buf: Buffer, offset: number): number {
+// The 32-bit seconds of an NTP timestamp start again every 136 years, next in February 2036.
+const NTP_ERA_MS = 2 ** 32 * 1000
+
+/** Read a 64-bit NTP timestamp (seconds + 32-bit fraction) as Unix ms, in the era nearest `nearMs`. */
+function readNtpTimestamp(buf: Buffer, offset: number, nearMs: number): number {
   const seconds = buf.readUInt32BE(offset)
   const fraction = buf.readUInt32BE(offset + 4)
-  return (seconds - NTP_UNIX_EPOCH_DIFF) * 1000 + (fraction * 1000) / 2 ** 32
+  const ms =
+    (seconds - NTP_UNIX_EPOCH_DIFF) * 1000 + (fraction * 1000) / 2 ** 32
+  return ms + Math.round((nearMs - ms) / NTP_ERA_MS) * NTP_ERA_MS
 }
 
 /**
@@ -94,6 +103,7 @@ function queryNtp(host: string): Promise<Offset> {
 
     socket.once("message", (msg) => {
       const t4 = Date.now()
+      const mono = performance.now()
       // A short packet would make the reads below throw inside this handler,
       // which is an uncaught exception rather than a rejected promise.
       if (msg.length < 48) {
@@ -123,13 +133,14 @@ function queryNtp(host: string): Promise<Offset> {
         )
         return
       }
-      const t2 = readNtpTimestamp(msg, 32) // server receive
-      const t3 = readNtpTimestamp(msg, 40) // server transmit
+      const t2 = readNtpTimestamp(msg, 32, t4) // server receive
+      const t3 = readNtpTimestamp(msg, 40, t4) // server transmit
       finish(() =>
         resolve({
           offsetMs: (t2 - t1 + (t3 - t4)) / 2,
           rttMs: t4 - t1 - (t3 - t2),
           at: t4,
+          mono,
           source: `ntp:${host}`,
         })
       )
@@ -152,6 +163,7 @@ async function queryHttp(): Promise<Offset> {
     signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
   })
   const t4 = Date.now()
+  const mono = performance.now()
   const text = await res.text()
   const match = text.match(/^ts=([\d.]+)/m)
   if (!match) throw new Error("no ts in cloudflare trace")
@@ -161,6 +173,7 @@ async function queryHttp(): Promise<Offset> {
     offsetMs: serverMs - (t1 + (t4 - t1) / 2),
     rttMs: t4 - t1,
     at: t4,
+    mono,
     source: "http:cloudflare",
   }
 }
@@ -183,7 +196,12 @@ async function measureOffset(): Promise<Offset | null> {
 async function getOffset(): Promise<Offset> {
   const trustedFor =
     cached?.source === "uncorrected" ? RETRY_AFTER_FAILURE_MS : REFRESH_AFTER_MS
-  if (cached && Date.now() - cached.at < trustedFor) return cached
+  if (cached) {
+    const age = Date.now() - cached.at
+    const stepped =
+      Math.abs(age - (performance.now() - cached.mono)) > STEP_TOLERANCE_MS
+    if (age < trustedFor && !stepped) return cached
+  }
 
   // Coalesce concurrent refreshes into a single measurement.
   if (!inFlight) {
@@ -194,6 +212,7 @@ async function getOffset(): Promise<Offset> {
             offsetMs: 0,
             rttMs: 0,
             at: Date.now(),
+            mono: performance.now(),
             source: "uncorrected",
           }
       )

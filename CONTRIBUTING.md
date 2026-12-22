@@ -26,6 +26,8 @@ bun run build
 bun run e2e             # needs `bunx playwright install` once
 ```
 
+After the build, CI also serves it on port 4311 and loads it in headless Chrome with `bun .github/load-check.mjs`, which needs `google-chrome` on the PATH.
+
 The unit tests (Vitest, `lib/*.test.ts`) cover the time math, and the browser tests (Playwright, `e2e/`) load the page in Chromium, Firefox and WebKit. Verify anything visual by running the app and exercising the affected behavior.
 
 ## Code style
