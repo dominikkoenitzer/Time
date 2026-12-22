@@ -531,7 +531,7 @@ describe("getServerTime after a failed lookup", () => {
   const answer = async () => new Response(`ts=${(Date.now() + 1500) / 1000}\n`)
 
   beforeEach(() => {
-    vi.useFakeTimers({ toFake: ["Date"] })
+    vi.useFakeTimers({ toFake: ["Date", "performance"] })
     vi.setSystemTime(Date.UTC(2026, 0, 1))
     vi.resetModules()
     // Every NTP query fails at once, as it does where UDP is blocked.
@@ -553,7 +553,8 @@ describe("getServerTime after a failed lookup", () => {
     vi.useRealTimers()
   })
 
-  const later = (ms: number) => vi.setSystemTime(Date.now() + ms)
+  // Time passing moves the monotonic clock too; moving only Date is a clock step.
+  const later = (ms: number) => vi.advanceTimersByTime(ms)
 
   it("tries again soon instead of serving the host clock for minutes", async () => {
     const fetch = vi
