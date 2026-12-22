@@ -57,11 +57,16 @@ interface Offset {
 let cached: Offset | null = null
 let inFlight: Promise<Offset> | null = null
 
-/** Read a 64-bit NTP timestamp (seconds + 32-bit fraction) as Unix ms. */
-function readNtpTimestamp(buf: Buffer, offset: number): number {
+// The 32-bit seconds of an NTP timestamp start again every 136 years, next in February 2036.
+const NTP_ERA_MS = 2 ** 32 * 1000
+
+/** Read a 64-bit NTP timestamp (seconds + 32-bit fraction) as Unix ms, in the era nearest `nearMs`. */
+function readNtpTimestamp(buf: Buffer, offset: number, nearMs: number): number {
   const seconds = buf.readUInt32BE(offset)
   const fraction = buf.readUInt32BE(offset + 4)
-  return (seconds - NTP_UNIX_EPOCH_DIFF) * 1000 + (fraction * 1000) / 2 ** 32
+  const ms =
+    (seconds - NTP_UNIX_EPOCH_DIFF) * 1000 + (fraction * 1000) / 2 ** 32
+  return ms + Math.round((nearMs - ms) / NTP_ERA_MS) * NTP_ERA_MS
 }
 
 /**
@@ -128,8 +133,8 @@ function queryNtp(host: string): Promise<Offset> {
         )
         return
       }
-      const t2 = readNtpTimestamp(msg, 32) // server receive
-      const t3 = readNtpTimestamp(msg, 40) // server transmit
+      const t2 = readNtpTimestamp(msg, 32, t4) // server receive
+      const t3 = readNtpTimestamp(msg, 40, t4) // server transmit
       finish(() =>
         resolve({
           offsetMs: (t2 - t1 + (t3 - t4)) / 2,

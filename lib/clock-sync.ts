@@ -125,8 +125,8 @@ async function measure() {
           now?: unknown
           source?: unknown
         }
-        // A reply without a usable time counts as a lost one.
-        if (typeof now !== "number" || !Number.isFinite(now)) {
+        // A reply without a time a date can hold counts as a lost one.
+        if (typeof now !== "number" || Number.isNaN(new Date(now).getTime())) {
           throw new Error("/api/time sent no time")
         }
 
