@@ -9,6 +9,8 @@ const WATCH_INTERVAL_MS = 5000
 const RETRY_AFTER_FAILURE_MS = 30_000
 // A request still open after this, body included, is dropped so syncs go on.
 const REQUEST_TIMEOUT_MS = 10_000
+// An answer less sure than this moves the clock only when it disagrees with it by more than its own doubt.
+const DOUBT_LIMIT_MS = 500
 
 export interface SyncSample {
   offsetMs: number
@@ -136,6 +138,14 @@ async function measure() {
           checked: source !== "uncorrected",
         })
       } catch {
+        // One request ran into the limit: a sure answer in hand counts now, not after four more.
+        if (
+          abort.signal.aborted &&
+          samples.length > 0 &&
+          pickBestSample(samples).rttMs / 2 < DOUBT_LIMIT_MS
+        ) {
+          break
+        }
         continue
       } finally {
         clearTimeout(timer)
@@ -145,7 +155,13 @@ async function measure() {
     if (samples.length === 0) throw new Error("/api/time never answered")
     const best = pickBestSample(samples)
 
-    appliedOffsetMs = best.offsetMs
+    const doubtMs = best.rttMs / 2
+    if (
+      doubtMs < DOUBT_LIMIT_MS ||
+      Math.abs(best.offsetMs - appliedOffsetMs) > doubtMs
+    ) {
+      appliedOffsetMs = best.offsetMs
+    }
     lastSync = { ok: true, measuredAt: Date.now() }
     // An unchecked server clock is no ground for calling the device exact.
     deviceClock = best.checked

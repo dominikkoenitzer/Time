@@ -132,6 +132,29 @@ describe("the page against a server time answer it cannot use", () => {
     expect(slowLast.getDeviceClock()).toEqual({ offsetMs: 5000, errorMs: 50 })
   })
 
+  it("leaves a clock alone that a slow answer cannot tell from a right one", async () => {
+    // The device is exact; the four seconds the answer took are not its fault.
+    const sync = await startSync(after(4000, 0))
+    await vi.advanceTimersByTimeAsync(5 * 4000)
+
+    expect(sync.getDeviceClock()).toEqual({ offsetMs: 2000, errorMs: 2000 })
+    expect(sync.correctedNowMs()).toBe(Date.now())
+  })
+
+  it("still corrects a wrong clock from slow answers", async () => {
+    const sync = await startSync(after(4000, 3_600_000))
+    await vi.advanceTimersByTimeAsync(5 * 4000)
+
+    expect(sync.correctedNowMs()).toBe(Date.now() + 3_602_000)
+  })
+
+  it("uses the answer it has once a later request runs into the time limit", async () => {
+    const sync = await startSync(after(100, 3_600_000), after(10_001, 0))
+    await vi.advanceTimersByTimeAsync(100 + 10_000)
+
+    expect(sync.correctedNowMs()).toBe(Date.now() + 3_600_050)
+  })
+
   it("is not moved by a server whose answers go back in time", async () => {
     const sync = await startSync(
       after(100, 4950),
