@@ -115,8 +115,9 @@ export function getIsoWeek(wall: WallClock): number {
 /**
  * How far the visitor's own clock is from the server's, for the caption under
  * the face. `offsetMs` is server minus device, so a positive offset means the
- * device runs behind; `errorMs` is the most the measurement can be off by. Inside that margin the device is called exact,
- * since nothing finer can honestly be claimed.
+ * device runs behind; `errorMs` is the most the measurement can be off by.
+ * Inside that margin the device is called exact, since nothing finer can
+ * honestly be claimed.
  */
 export function formatDeviceOffset(offsetMs: number, errorMs: number): string {
   // Rounded up: a local round trip of a millisecond would otherwise print a

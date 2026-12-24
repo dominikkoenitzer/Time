@@ -434,6 +434,42 @@ describe("the sync in the browser", () => {
     expect(Math.abs(sync.correctedNowMs() - trueNow())).toBeLessThan(1)
   })
 
+  describe.each([
+    ["back", -3_600_000],
+    ["forward", 3_600_000],
+  ])("when the clock is turned %s and requests fail", (_side, stepMs) => {
+    it.each([
+      ["are lost", 2000],
+      ["run into the time limit", Infinity],
+    ])("drops the answer from before when the rest %s", async (_name, ms) => {
+      const sync = await startSync()
+      let asked = 0
+      vi.stubGlobal("fetch", async (_url: string, init?: RequestInit) => {
+        if (asked++ === 0) return Response.json({ now: trueNow() })
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () =>
+            reject(init.signal?.reason)
+          )
+          if (ms < Infinity)
+            setTimeout(() => reject(new TypeError("Failed to fetch")), ms)
+        })
+      })
+      // The watchdog asks every five seconds: step until the resync is under way.
+      while (asked < 2) await vi.advanceTimersByTimeAsync(100)
+      vi.setSystemTime(Date.now() + stepMs)
+      await vi.advanceTimersByTimeAsync(60_000)
+
+      if (stepMs < 0) {
+        expect(Math.abs(sync.correctedNowMs() - trueNow())).toBeLessThan(1)
+        expect(sync.getDeviceClock()?.offsetMs).toBeCloseTo(3_602_000, 0)
+      } else {
+        // How far forward it went is unknown until an answer comes, and it says so.
+        expect(sync.getSyncState()).toBe("failed")
+        expect(sync.getDeviceClock()).toBeNull()
+      }
+    })
+  })
+
   it("lets an unchecked server correct a device clock turned forward", async () => {
     const sync = await startSync()
     vi.stubGlobal("fetch", async () =>

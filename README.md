@@ -7,7 +7,7 @@ This code is public for reference and transparency only: using, copying, changin
 Time shows the precise, server-corrected current time, synchronized the same way NTP works, so it stays right even when the device you're viewing it on is set wrong. The whole site is one screen, greyscale and centred. Nothing to scroll, nothing to click, nothing to dismiss.
 
 [![CI](https://github.com/dominikkoenitzer/Time/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/dominikkoenitzer/Time/actions/workflows/ci.yml)
-[![tests](https://img.shields.io/badge/tests-291%20passing-3178c6)](lib/time.test.ts)
+[![tests](https://img.shields.io/badge/tests-295%20passing-3178c6)](lib/time.test.ts)
 ![Next.js](https://img.shields.io/badge/Next.js-16-black?logo=nextdotjs)
 ![TypeScript](https://img.shields.io/badge/TypeScript-6-3178c6?logo=typescript&logoColor=white)
 ![Tailwind CSS](https://img.shields.io/badge/Tailwind_CSS-4-38bdf8?logo=tailwindcss&logoColor=white)
@@ -88,7 +88,7 @@ The site needs no environment variables to run. One optional variable is support
 
 Two layers keep the time honest. On the server, `lib/server-time.ts` disciplines the `/api/time` endpoint against public NTP servers (Cloudflare, Google, `pool.ntp.org`) over UDP, with an HTTP fallback, so the endpoint returns true UTC even if the host's own clock has drifted.
 
-On the client, `lib/clock-sync.ts` samples that endpoint several times. It keeps the sample with the lowest round-trip time, compensates the server timestamp for half that round trip, and treats RTT/2 of the best sample plus half the server's own round trip to its time source as the accuracy bound. The first answer corrects the clock at once and a quicker one refines it. A server time that could not be checked never replaces a checked one. Watchdogs re-measure when the wall-vs-monotonic baseline jumps (a manual clock change or sleep/wake), every 30 seconds after a failed measurement, once the result is five minutes old while the page is in view, or when the tab becomes visible again after the result goes stale.
+On the client, `lib/clock-sync.ts` samples that endpoint several times. It keeps the sample with the lowest round-trip time, compensates the server timestamp for half that round trip, and treats RTT/2 of the best sample plus half the server's own round trip to its time source as the accuracy bound. The first answer corrects the clock at once and a quicker one refines it. A server time that could not be checked does not replace a checked one, unless the device clock has jumped forward since. Watchdogs re-measure when the wall-vs-monotonic baseline jumps (a manual clock change or sleep/wake), every 30 seconds after a failed measurement, once the result is five minutes old while the page is in view, or when the tab becomes visible again after the result goes stale.
 
 ## Contributing
 

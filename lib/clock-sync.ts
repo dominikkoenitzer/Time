@@ -121,7 +121,7 @@ function pickSample(samples: readonly Sample[]): Sample {
 
 /** Move the page to what a sample says. */
 function settle(best: Sample) {
-  // A clock nobody checked never replaces a checked offset.
+  // A clock nobody checked never replaces a checked offset that still holds.
   if (best.checked || !offsetChecked) {
     if (
       best.errorMs < DOUBT_LIMIT_MS ||
@@ -205,6 +205,8 @@ async function measure() {
     const waiting = state === "syncing" || state === "failed"
     const samples: Sample[] = []
     let settled: Sample | null = null
+    // Samples from before a step used the old clock, so all of them go.
+    const stepped = () => noticeJump() || jumps !== jumpsBefore
 
     for (let i = 0; i < SAMPLES; i++) {
       const abort = new AbortController()
@@ -235,8 +237,7 @@ async function measure() {
           throw new Error("/api/time sent no time")
         }
 
-        // The clock was stepped since the start: these samples used the old one.
-        if (noticeJump() || jumps !== jumpsBefore) {
+        if (stepped()) {
           remeasure = true
           return
         }
@@ -257,6 +258,10 @@ async function measure() {
           settle(best)
         }
       } catch {
+        if (stepped()) {
+          remeasure = true
+          return
+        }
         // One request ran into the limit: a sure answer in hand counts now, not after four more.
         if (
           abort.signal.aborted &&
