@@ -45,6 +45,7 @@ vi.mock("@/hooks/use-now", () => ({ useNow: () => new Date(Date.now()) }))
 vi.mock("@/lib/clock-sync", () => ({
   correctedNowMs: () => Date.now() + 5250,
   getDeviceClock: () => null,
+  getSyncState: () => "checked",
   subscribeDeviceClock: () => () => {},
 }))
 

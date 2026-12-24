@@ -115,9 +115,9 @@ export function getIsoWeek(wall: WallClock): number {
 /**
  * How far the visitor's own clock is from the server's, for the caption under
  * the face. `offsetMs` is server minus device, so a positive offset means the
- * device runs behind; `errorMs` is half the winning round trip, the most the
- * measurement can be off by. Inside that margin the device is called exact,
- * since nothing finer can honestly be claimed.
+ * device runs behind; `errorMs` is the most the measurement can be off by.
+ * Inside that margin the device is called exact, since nothing finer can
+ * honestly be claimed.
  */
 export function formatDeviceOffset(offsetMs: number, errorMs: number): string {
   // Rounded up: a local round trip of a millisecond would otherwise print a
@@ -129,7 +129,26 @@ export function formatDeviceOffset(offsetMs: number, errorMs: number): string {
   // Judged against the printed margin, so no caption reads "0.00 s behind".
   if (Math.abs(offsetMs) <= marginMs) return `Device exact ${margin}`
   const side = offsetMs > 0 ? "behind" : "ahead"
-  return `Device ${formatSeconds(Math.abs(offsetMs))} ${side} ${margin}`
+  return `Device ${formatSpan(Math.abs(offsetMs))} ${side} ${margin}`
+}
+
+const UNITS = [
+  ["d", 86_400],
+  ["h", 3600],
+  ["min", 60],
+  ["s", 1],
+] as const
+
+/** Seconds below a minute, then the two largest units: 2 min 5 s, 1 h, 3 d 4 h. */
+function formatSpan(ms: number): string {
+  if (Number((ms / 1000).toFixed(1)) < 60) return formatSeconds(ms)
+  const seconds = Math.round(ms / 1000)
+  const first = UNITS.findIndex(([, size]) => seconds >= size)
+  const [unit, size] = UNITS[first]
+  const [nextUnit, nextSize] = UNITS[first + 1]
+  const rest = Math.floor((seconds % size) / nextSize)
+  const whole = `${Math.floor(seconds / size)} ${unit}`
+  return rest > 0 ? `${whole} ${rest} ${nextUnit}` : whole
 }
 
 /** 0.34 s, 12.3 s, 125 s: two decimals while they mean something, then fewer. */
