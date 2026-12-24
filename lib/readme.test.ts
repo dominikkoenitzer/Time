@@ -6,6 +6,21 @@ import { expect, it } from "vitest"
 
 const root = fileURLToPath(new URL("..", import.meta.url))
 
+it("the texts promise no more than the margin the clock shows", () => {
+  const read = (file: string) =>
+    readFileSync(new URL(`../${file}`, import.meta.url), "utf8")
+  const readme = read("README.md")
+
+  expect(readme).not.toContain("No external time APIs")
+  expect(readme).toMatch(/margin it shows, usually hundredths of a second/)
+  for (const text of [readme, read("public/llms.txt"), read("lib/site.ts")]) {
+    expect(text).not.toMatch(
+      /(accurate|stays right|corrected) to within hundredths/
+    )
+    expect(text).toContain("margin")
+  }
+})
+
 it("the README badge gives the number of tests vitest runs", () => {
   const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8")
   const badge = /badge\/tests-(\d+)%20passing/.exec(readme)
