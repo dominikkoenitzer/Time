@@ -155,12 +155,12 @@ function queryNtp(host: string): Promise<Offset> {
   })
 }
 
-/** HTTP fallback: Cloudflare's edge clock (`ts=` is Unix seconds, fractional). */
-async function queryHttp(): Promise<Offset> {
+/** One request to Cloudflare's edge clock (`ts=` is Unix seconds, fractional). */
+async function queryTrace(signal: AbortSignal): Promise<Offset> {
   const t1 = Date.now()
   const res = await fetch("https://www.cloudflare.com/cdn-cgi/trace", {
     cache: "no-store",
-    signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+    signal,
   })
   const t4 = Date.now()
   const mono = performance.now()
@@ -175,6 +175,22 @@ async function queryHttp(): Promise<Offset> {
     at: t4,
     mono,
     source: "http:cloudflare",
+  }
+}
+
+/**
+ * HTTP fallback, asked twice. The first request also pays for opening the
+ * connection, all of it before the stamp, which would pull the midpoint off.
+ * The second runs on the open connection. If it fails, the first answer stands.
+ */
+async function queryHttp(): Promise<Offset> {
+  const signal = AbortSignal.timeout(HTTP_TIMEOUT_MS)
+  const first = await queryTrace(signal)
+  try {
+    const second = await queryTrace(signal)
+    return second.rttMs <= first.rttMs ? second : first
+  } catch {
+    return first
   }
 }
 

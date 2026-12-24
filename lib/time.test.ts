@@ -207,6 +207,84 @@ describe("the sync against /api/time", () => {
     expect(sync.getDeviceClock()).toBeNull()
   })
 
+  it("keeps a checked offset when a later server reply is unchecked", async () => {
+    const sync = await startSync(ahead, ahead, ahead, ahead, ahead, async () =>
+      Response.json({ now: Date.now() + 9000, source: "uncorrected" })
+    )
+    expect(sync.getSyncState()).toBe("checked")
+    await vi.advanceTimersByTimeAsync(6 * 60_000)
+    expect(sync.correctedNowMs()).toBe(Date.now() + 5000)
+    expect(sync.getSyncState()).toBe("unchecked")
+  })
+
+  it("takes a checked reply over a quicker unchecked one", async () => {
+    const sync = await startSync(unchecked, async () => {
+      await new Promise((done) => setTimeout(done, 100))
+      return Response.json({ now: Date.now() + 7050, source: "ntp:test" })
+    })
+    expect(sync.getSyncState()).toBe("unchecked")
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(sync.correctedNowMs()).toBe(Date.now() + 7100)
+    expect(sync.getSyncState()).toBe("checked")
+  })
+
+  it("says it is syncing, then not synced, then synced", async () => {
+    const sync = await startSync(hung, lost, lost, lost, lost, ahead)
+    expect(sync.getSyncState()).toBe("syncing")
+    const listener = vi.fn()
+    sync.subscribeDeviceClock(listener)
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(sync.getSyncState()).toBe("failed")
+    expect(listener).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(35_000)
+    expect(sync.getSyncState()).toBe("checked")
+  })
+
+  it("counts the first answer at once and lets a quicker one replace it", async () => {
+    const after =
+      (ms: number, aheadMs: number): Fetch =>
+      async () => {
+        await new Promise((done) => setTimeout(done, ms))
+        return Response.json({ now: Date.now() + aheadMs })
+      }
+    const sync = await startSync(
+      after(200, 5000),
+      after(2000, 0),
+      after(20, 5000)
+    )
+    await vi.advanceTimersByTimeAsync(200)
+    expect(sync.correctedNowMs()).toBe(Date.now() + 5100)
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(sync.correctedNowMs()).toBe(Date.now() + 5100)
+    await vi.advanceTimersByTimeAsync(60)
+    expect(sync.correctedNowMs()).toBe(Date.now() + 5010)
+    expect(sync.getDeviceClock()).toEqual({ offsetMs: 5010, errorMs: 10 })
+  })
+
+  it("adds the server's own margin to the round trip's", async () => {
+    const sync = await startSync(async () => {
+      await new Promise((done) => setTimeout(done, 10))
+      return Response.json({
+        now: Date.now(),
+        source: "http:cloudflare",
+        rttMs: 80,
+      })
+    })
+    await vi.advanceTimersByTimeAsync(100)
+    expect(sync.getDeviceClock()?.errorMs).toBe(45)
+  })
+
+  it.each([
+    ["null", null],
+    ["a text", "80"],
+    ["a negative number", -80],
+  ])("ignores a server margin that is %s", async (_name, rttMs) => {
+    const sync = await startSync(async () =>
+      Response.json({ now: Date.now(), rttMs })
+    )
+    expect(sync.getDeviceClock()?.errorMs).toBe(0)
+  })
+
   it("drops the device caption when a later server reply is unchecked", async () => {
     const sync = await startSync(ahead, ahead, ahead, ahead, ahead, unchecked)
     expect(sync.getDeviceClock()).not.toBeNull()
@@ -317,6 +395,71 @@ describe("the sync in the browser", () => {
     await vi.advanceTimersByTimeAsync(60_000)
 
     expect(requests).toBe(10)
+    expect(Math.abs(sync.correctedNowMs() - trueNow())).toBeLessThan(1)
+  })
+
+  it("takes up a device clock turned back at once, before the server answers", async () => {
+    const sync = await startSync()
+    vi.stubGlobal("fetch", () => new Promise(() => {}))
+    vi.setSystemTime(Date.now() - 3_600_000)
+    await vi.advanceTimersByTimeAsync(5000)
+
+    expect(Math.abs(sync.correctedNowMs() - trueNow())).toBeLessThan(1)
+    expect(sync.getDeviceClock()?.offsetMs).toBeCloseTo(3_602_000, 0)
+  })
+
+  it("trusts the wall clock after sleep until the server answers", async () => {
+    // Asleep for an hour: the wall clock went on, the monotonic one stood still.
+    const sync = await startSync()
+    vi.stubGlobal("fetch", () => new Promise(() => {}))
+    vi.setSystemTime(Date.now() + 3_600_000)
+    trueBaseMs += 3_600_000
+    await vi.advanceTimersByTimeAsync(5000)
+
+    expect(Math.abs(sync.correctedNowMs() - trueNow())).toBeLessThan(1)
+    expect(sync.getSyncState()).toBe("syncing")
+    expect(sync.getDeviceClock()).toBeNull()
+  })
+
+  it("corrects a device clock turned forward with the first answer", async () => {
+    const sync = await startSync()
+    let answered = 0
+    vi.stubGlobal("fetch", async () => {
+      if (answered++ > 0) return new Promise(() => {})
+      return Response.json({ now: trueNow() })
+    })
+    vi.setSystemTime(Date.now() + 3_600_000)
+    await vi.advanceTimersByTimeAsync(5000)
+
+    expect(Math.abs(sync.correctedNowMs() - trueNow())).toBeLessThan(1)
+  })
+
+  it("lets an unchecked server correct a device clock turned forward", async () => {
+    const sync = await startSync()
+    vi.stubGlobal("fetch", async () =>
+      Response.json({ now: trueNow(), source: "uncorrected" })
+    )
+    vi.setSystemTime(Date.now() + 3_600_000)
+    await vi.advanceTimersByTimeAsync(5000)
+
+    expect(Math.abs(sync.correctedNowMs() - trueNow())).toBeLessThan(1)
+    expect(sync.getSyncState()).toBe("unchecked")
+  })
+
+  it("drops an answer whose request started before the clock was turned back", async () => {
+    const sync = await startSync()
+    vi.stubGlobal("fetch", async () => {
+      await new Promise((done) => setTimeout(done, 100))
+      return Response.json({ now: trueNow() - 50 })
+    })
+    // A resync is on its way when the clock is turned back between two looks.
+    await vi.advanceTimersByTimeAsync(5 * 60_000 + 5000)
+    await vi.advanceTimersByTimeAsync(50)
+    vi.setSystemTime(Date.now() - 3_600_000)
+    await vi.advanceTimersByTimeAsync(60)
+
+    expect(Math.abs(sync.correctedNowMs() - trueNow())).toBeLessThan(1)
+    await vi.advanceTimersByTimeAsync(1000)
     expect(Math.abs(sync.correctedNowMs() - trueNow())).toBeLessThan(1)
   })
 
@@ -609,17 +752,38 @@ describe("formatDeviceOffset: the caption under the face", () => {
     )
     expect(formatDeviceOffset(60_000, 59_960)).toBe("Device exact ±60 s")
     expect(formatDeviceOffset(60_400, 60_400)).toBe("Device exact ±61 s")
-    expect(formatDeviceOffset(62_000, 60_400)).toBe("Device 62 s behind ±61 s")
+    expect(formatDeviceOffset(62_000, 60_400)).toBe(
+      "Device 1 min 2 s behind ±61 s"
+    )
   })
 
   it("drops decimals as the error grows", () => {
     expect(formatDeviceOffset(12_345, 30)).toBe("Device 12.3 s behind ±0.03 s")
-    expect(formatDeviceOffset(-125_400, 30)).toBe("Device 125 s ahead ±0.03 s")
+    expect(formatDeviceOffset(-125_400, 30)).toBe(
+      "Device 2 min 5 s ahead ±0.03 s"
+    )
+  })
+
+  it.each([
+    [59_900, "59.9 s"],
+    [119_600, "2 min"],
+    [3_600_000, "1 h"],
+    [5_430_000, "1 h 30 min"],
+    [86_400_000, "1 d"],
+    [90_061_000, "1 d 1 h"],
+    [400 * 86_400_000, "400 d"],
+  ])("says an offset of %i ms as %s", (offsetMs, said) => {
+    expect(formatDeviceOffset(offsetMs, 5)).toBe(
+      `Device ${said} behind ±0.01 s`
+    )
+    expect(formatDeviceOffset(-offsetMs, 5)).toBe(
+      `Device ${said} ahead ±0.01 s`
+    )
   })
 
   it("rounds before it picks how many decimals to show", () => {
     expect(formatDeviceOffset(9_996, 30)).toBe("Device 10.0 s behind ±0.03 s")
-    expect(formatDeviceOffset(-59_960, 30)).toBe("Device 60 s ahead ±0.03 s")
+    expect(formatDeviceOffset(-59_960, 30)).toBe("Device 1 min ahead ±0.03 s")
     expect(formatDeviceOffset(0, 59_990)).toBe("Device exact ±60 s")
   })
 })
@@ -700,13 +864,45 @@ describe("getServerTime after a failed lookup", () => {
     expect(time.now).toBe(Date.now() + 1500)
   })
 
+  it("takes the HTTP answer that did not pay for opening the connection", async () => {
+    // Opening takes 200ms, all of it before the stamp; an open connection takes 40ms.
+    let opened = false
+    vi.stubGlobal("fetch", async () => {
+      if (!opened) later(200)
+      opened = true
+      later(20)
+      const stamp = Date.now() + 1500
+      later(20)
+      return new Response(`ts=${stamp / 1000}\n`)
+    })
+    const { getServerTime } = await import("./server-time")
+
+    const time = await getServerTime()
+    expect(time.offsetMs).toBe(1500)
+    expect(time.rttMs).toBe(40)
+  })
+
+  it("keeps the first HTTP answer when the second request fails", async () => {
+    const fetch = vi
+      .fn()
+      .mockImplementationOnce(answer)
+      .mockRejectedValue(new Error("offline"))
+    vi.stubGlobal("fetch", fetch)
+    const { getServerTime } = await import("./server-time")
+
+    const time = await getServerTime()
+    expect(time.source).toBe("http:cloudflare")
+    expect(time.offsetMs).toBe(1500)
+  })
+
   it("asks the sources once for requests that arrive together", async () => {
     const fetch = vi.fn().mockImplementation(answer)
     vi.stubGlobal("fetch", fetch)
     const { getServerTime } = await import("./server-time")
 
     await Promise.all([getServerTime(), getServerTime()])
-    expect(fetch).toHaveBeenCalledTimes(1)
+    // One lookup is two requests, the second on the open connection.
+    expect(fetch).toHaveBeenCalledTimes(2)
   })
 
   it("still trusts a real measurement for five minutes", async () => {
@@ -717,10 +913,10 @@ describe("getServerTime after a failed lookup", () => {
     await getServerTime()
     later(4 * 60_000)
     await getServerTime()
-    expect(fetch).toHaveBeenCalledTimes(1)
+    expect(fetch).toHaveBeenCalledTimes(2)
     later(60_000)
     await getServerTime()
-    expect(fetch).toHaveBeenCalledTimes(2)
+    expect(fetch).toHaveBeenCalledTimes(4)
   })
 })
 

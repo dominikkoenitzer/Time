@@ -53,3 +53,24 @@ for (const { path, status, syncs } of PAGES) {
     expect(problems).toEqual([])
   })
 }
+
+test("says the clock needs JavaScript when scripts are off", async ({
+  browser,
+}) => {
+  const context = await browser.newContext({ javaScriptEnabled: false })
+  const page = await context.newPage()
+  await page.goto("/")
+  // Text matchers pass over noscript, so its own text is read.
+  const note = page.locator("noscript")
+  await expect(note).toBeVisible()
+  expect(await note.innerText()).toMatch(/^The clock needs JavaScript to run$/i)
+  await context.close()
+})
+
+test("says the clock is not synced when the server time cannot be read", async ({
+  page,
+}) => {
+  await page.route("**/api/time", (route) => route.abort())
+  await page.goto("/")
+  await expect(page.getByText("Not synced")).toBeVisible()
+})

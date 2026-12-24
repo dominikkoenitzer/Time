@@ -6,7 +6,9 @@ import { useNow } from "@/hooks/use-now"
 import {
   correctedNowMs,
   getDeviceClock,
+  getSyncState,
   subscribeDeviceClock,
+  type SyncState,
 } from "@/lib/clock-sync"
 import {
   formatDeviceOffset,
@@ -28,6 +30,14 @@ const PLACEHOLDER = "--"
 /** Both caption rows are set identically. Hierarchy is carried by position. */
 const CAPTION =
   "font-mono text-[10px] tracking-[0.2em] text-muted-foreground uppercase sm:text-[11px]"
+
+/** What the caption says while there is no device clock to compare with. */
+const SYNC_CAPTION: Record<SyncState, string> = {
+  syncing: "Syncing",
+  failed: "Not synced",
+  checked: "Synced",
+  unchecked: "Server time unchecked",
+}
 
 /** Expo-out. No overshoot: back-easing on numerals reads as a toy. */
 const EXPO_OUT = "cubic-bezier(0.16, 1, 0.3, 1)"
@@ -222,6 +232,11 @@ export function Clock() {
     getDeviceClock,
     () => null
   )
+  const sync = React.useSyncExternalStore<SyncState>(
+    subscribeDeviceClock,
+    getSyncState,
+    () => "syncing"
+  )
   const wall = now && getWallClock(now)
   const face = React.useRef<HTMLTimeElement>(null)
 
@@ -276,12 +291,16 @@ export function Clock() {
       {/* What the sync measured about the visitor's own clock, the one thing
           only a synced clock can say. Pinned under the zone like the other
           captions, and its line is held from the first paint so nothing moves
-          when the measurement lands. */}
+          when the measurement lands. Until then it says where the sync is. */}
       <p className={`mt-1 ${CAPTION}`}>
         {device ? (
           formatDeviceOffset(device.offsetMs, device.errorMs)
+        ) : now ? (
+          SYNC_CAPTION[sync]
         ) : (
-          <>&nbsp;</>
+          <>
+            <noscript>The clock needs JavaScript to run</noscript>&nbsp;
+          </>
         )}
       </p>
     </div>
