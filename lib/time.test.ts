@@ -398,6 +398,117 @@ describe("the sync in the browser", () => {
     expect(Math.abs(sync.correctedNowMs() - trueNow())).toBeLessThan(1)
   })
 
+  // Answers take 36ms, stamped halfway, so the page sees that its clocks are fine.
+  function answerInTime() {
+    vi.stubGlobal("fetch", async () => {
+      requests++
+      await new Promise((done) => setTimeout(done, 18))
+      const now = trueNow()
+      await new Promise((done) => setTimeout(done, 18))
+      return Response.json({ now })
+    })
+  }
+
+  async function startFineSync() {
+    answerInTime()
+    const sync = await startSync()
+    await vi.advanceTimersByTimeAsync(1000)
+    return sync
+  }
+
+  it.each([160, 200, 800, -200, -800])(
+    "is right again soon after the device clock is stepped by %ims",
+    async (stepMs) => {
+      const sync = await startFineSync()
+      vi.setSystemTime(Date.now() + stepMs)
+      await vi.advanceTimersByTimeAsync(5000)
+
+      expect(requests).toBe(10)
+      expect(Math.abs(sync.correctedNowMs() - trueNow())).toBeLessThan(1)
+      expect(sync.getDeviceClock()?.offsetMs).toBeCloseTo(2000 - stepMs, 0)
+    }
+  )
+
+  // Known limit: seen only by the ordinary measurement, up to five minutes later.
+  it.each([140, -140])(
+    "leaves a step of %ims to the next measurement",
+    async (stepMs) => {
+      const sync = await startFineSync()
+      vi.setSystemTime(Date.now() + stepMs)
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(requests).toBe(5)
+
+      await vi.advanceTimersByTimeAsync(5 * 60_000)
+      expect(Math.abs(sync.correctedNowMs() - trueNow())).toBeLessThan(1)
+    }
+  )
+
+  it.each([200, 800, -200, -800])(
+    "does not call the device exact between a step of %ims and the answer",
+    async (stepMs) => {
+      // Off by the step before it and right after it, the case closest to "exact".
+      trueBaseMs += stepMs - 2000
+      const sync = await startFineSync()
+      vi.stubGlobal("fetch", () => new Promise(() => {}))
+      vi.setSystemTime(Date.now() + stepMs)
+      await vi.advanceTimersByTimeAsync(5000)
+
+      expect(sync.getSyncState()).toBe("syncing")
+      expect(sync.getDeviceClock()).toBeNull()
+    }
+  )
+
+  it("does not ask for every step of a clock that is set again and again", async () => {
+    const sync = await startFineSync()
+    for (let i = 0; i < 10; i++) {
+      vi.setSystemTime(Date.now() + 200)
+      await vi.advanceTimersByTimeAsync(6000)
+    }
+    // At most one measurement of five requests every 30 seconds.
+    expect(requests).toBeLessThanOrEqual(5 + 3 * 5)
+
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(Math.abs(sync.correctedNowMs() - trueNow())).toBeLessThan(1)
+    expect(sync.getSyncState()).toBe("checked")
+  })
+
+  it("measures once when a step and an old result fall on the same look", async () => {
+    await startFineSync()
+    await vi.advanceTimersByTimeAsync(5 * 60_000 - 1500)
+    expect(requests).toBe(5)
+    vi.setSystemTime(Date.now() + 200)
+    await vi.advanceTimersByTimeAsync(20_000)
+
+    expect(requests).toBe(10)
+  })
+
+  describe.each([
+    ["1ms, down", 1, () => 0],
+    ["100ms, down", 100, () => 0],
+    ["100ms, up or down", 100, Math.random],
+  ])("in a browser that rounds both clocks to %s", (_name, stepMs, up) => {
+    it("asks no more often in an hour of drift", async () => {
+      const wall = Date.now.bind(Date)
+      const mono = performance.now.bind(performance)
+      const round = (ms: number) =>
+        (Math.floor(ms / stepMs) + (up() < 0.5 ? 0 : 1)) * stepMs
+      vi.spyOn(Date, "now").mockImplementation(() => round(wall()))
+      vi.spyOn(performance, "now").mockImplementation(() => round(mono()))
+      try {
+        await startFineSync()
+        // Hidden, so that only a jump could ask. The clock gains 500 millionths.
+        visibility = "hidden"
+        for (let i = 0; i < 720; i++) {
+          vi.setSystemTime(wall() + (i % 2 ? 2 : 3))
+          await vi.advanceTimersByTimeAsync(5007)
+        }
+        expect(requests).toBe(5)
+      } finally {
+        vi.restoreAllMocks()
+      }
+    })
+  })
+
   it("takes up a device clock turned back at once, before the server answers", async () => {
     const sync = await startSync()
     vi.stubGlobal("fetch", () => new Promise(() => {}))

@@ -2,7 +2,13 @@
 
 const SAMPLES = 5
 const RESYNC_AFTER_MS = 5 * 60_000
-const ADJUSTMENT_THRESHOLD_MS = 1000
+// The two clocks further apart than this since the last look: the device clock was set.
+const ADJUSTMENT_THRESHOLD_MS = 150
+// Some browsers round both clocks to whole steps of 100ms, up or down, which alone can look like a jump of 300ms.
+const COARSE_STEP_MS = 100
+const COARSE_THRESHOLD_MS = 350
+// A step larger than this is measured at once; smaller ones no more often than RETRY_AFTER_FAILURE_MS.
+const LARGE_STEP_MS = 1000
 const WATCH_INTERVAL_MS = 5000
 // After a failed measurement (offline, a flaky first request) the watchdog
 // tries again this often instead of waiting for the tab to be hidden and shown.
@@ -143,6 +149,18 @@ function settle(best: Sample) {
 let baseline = 0
 let jumps = 0
 
+// Coarse until two readings are apart by anything but whole coarse steps.
+let coarse = true
+let lastMono = 0
+
+// A small step that still has to be measured, and when one last was.
+let stepWaiting = false
+let stepMeasuredAt = -Infinity
+
+function thresholdMs(): number {
+  return coarse ? COARSE_THRESHOLD_MS : ADJUSTMENT_THRESHOLD_MS
+}
+
 /**
  * A jump between the wall clock and the monotonic clock means the device
  * clock was adjusted, or the machine slept.
@@ -150,21 +168,32 @@ let jumps = 0
  * Only an adjustment turns the wall clock back, so its size is known and the
  * offset takes it up at once. A jump forward can also be sleep, where the wall
  * clock is still right: the offset stays, and the next answer decides.
+ *
+ * Returns the size of the jump, 0 for none.
  */
-function noticeJump(): boolean {
-  const current = Date.now() - performance.now()
+function noticeJump(): number {
+  const mono = performance.now()
+  const offGrid = Math.abs(mono - lastMono) % COARSE_STEP_MS
+  if (offGrid > 1 && offGrid < COARSE_STEP_MS - 1) coarse = false
+  lastMono = mono
+
+  const current = Date.now() - mono
   const jumpMs = current - baseline
   baseline = current
-  if (Math.abs(jumpMs) <= ADJUSTMENT_THRESHOLD_MS) return false
+  if (Math.abs(jumpMs) <= thresholdMs()) return 0
 
   jumps++
   if (state === "checked" || state === "unchecked") {
     if (jumpMs < 0) {
       appliedOffsetMs -= jumpMs
       if (deviceClock) {
-        deviceClock = {
-          ...deviceClock,
-          offsetMs: deviceClock.offsetMs - jumpMs,
+        const offsetMs = deviceClock.offsetMs - jumpMs
+        // The size was read off rounded clocks: too close to exact to say so before an answer.
+        if (Math.abs(offsetMs) <= deviceClock.errorMs + thresholdMs()) {
+          state = "syncing"
+          deviceClock = null
+        } else {
+          deviceClock = { ...deviceClock, offsetMs }
         }
       }
     } else {
@@ -174,7 +203,7 @@ function noticeJump(): boolean {
     }
     tellListeners()
   }
-  return true
+  return Math.abs(jumpMs)
 }
 
 /**
@@ -201,12 +230,13 @@ async function measure() {
 
   try {
     noticeJump()
+    stepWaiting = false
     const jumpsBefore = jumps
     const waiting = state === "syncing" || state === "failed"
     const samples: Sample[] = []
     let settled: Sample | null = null
     // Samples from before a step used the old clock, so all of them go.
-    const stepped = () => noticeJump() || jumps !== jumpsBefore
+    const stepped = () => noticeJump() > 0 || jumps !== jumpsBefore
 
     for (let i = 0; i < SAMPLES; i++) {
       const abort = new AbortController()
@@ -296,10 +326,19 @@ async function measure() {
 }
 
 function startWatchdogs() {
-  baseline = Date.now() - performance.now()
+  lastMono = performance.now()
+  baseline = Date.now() - lastMono
 
   window.setInterval(() => {
-    if (noticeJump()) {
+    const jumpMs = noticeJump()
+    if (jumpMs > 0) stepWaiting = true
+    const sinceStepMs = performance.now() - stepMeasuredAt
+
+    if (
+      stepWaiting &&
+      (jumpMs > LARGE_STEP_MS || sinceStepMs >= RETRY_AFTER_FAILURE_MS)
+    ) {
+      stepMeasuredAt = performance.now()
       void measure()
     } else if (
       !measuring &&
