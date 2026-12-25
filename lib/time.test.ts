@@ -398,6 +398,73 @@ describe("the sync in the browser", () => {
     expect(Math.abs(sync.correctedNowMs() - trueNow())).toBeLessThan(1)
   })
 
+  it.each([200, 800, -800])(
+    "is right again soon after the device clock is stepped by %ims",
+    async (stepMs) => {
+      const sync = await startSync()
+      vi.setSystemTime(Date.now() + stepMs)
+      await vi.advanceTimersByTimeAsync(5000)
+
+      expect(requests).toBe(10)
+      expect(Math.abs(sync.correctedNowMs() - trueNow())).toBeLessThan(1)
+      expect(sync.getDeviceClock()?.offsetMs).toBeCloseTo(2000 - stepMs, 0)
+    }
+  )
+
+  it("does not call the device exact after a small step forward that no answer has measured", async () => {
+    trueBaseMs -= 2000
+    const sync = await startSync()
+    expect(sync.getDeviceClock()?.offsetMs).toBeCloseTo(0, 0)
+
+    vi.stubGlobal("fetch", async () => {
+      throw new TypeError("Failed to fetch")
+    })
+    vi.setSystemTime(Date.now() + 800)
+    await vi.advanceTimersByTimeAsync(5000)
+
+    expect(sync.getSyncState()).toBe("failed")
+    expect(sync.getDeviceClock()).toBeNull()
+  })
+
+  it("leaves a step within the noise of the two clocks to the next measurement", async () => {
+    await startSync()
+    vi.setSystemTime(Date.now() + 50)
+    await vi.advanceTimersByTimeAsync(60_000)
+
+    expect(requests).toBe(5)
+  })
+
+  it("asks no more often in a browser that rounds both clocks to 100ms", async () => {
+    await startSync()
+    const wall = Date.now.bind(Date)
+    const mono = performance.now.bind(performance)
+    vi.spyOn(Date, "now").mockImplementation(
+      () => Math.floor(wall() / 100) * 100
+    )
+    vi.spyOn(performance, "now").mockImplementation(
+      () => Math.floor(mono() / 100) * 100
+    )
+    // Uneven steps, so the looks fall on every phase of the rounding.
+    for (let i = 0; i < 1000; i++) {
+      vi.setSystemTime(wall() + (i % 2))
+      await vi.advanceTimersByTimeAsync(237)
+    }
+    vi.restoreAllMocks()
+
+    expect(requests).toBe(5)
+  })
+
+  it("does not add up a slow drift until it looks like a step", async () => {
+    await startSync()
+    // 500 millionths, for the four minutes before the result is old.
+    for (let i = 0; i < 48; i++) {
+      vi.setSystemTime(Date.now() + 2.5)
+      await vi.advanceTimersByTimeAsync(5000)
+    }
+
+    expect(requests).toBe(5)
+  })
+
   it("takes up a device clock turned back at once, before the server answers", async () => {
     const sync = await startSync()
     vi.stubGlobal("fetch", () => new Promise(() => {}))

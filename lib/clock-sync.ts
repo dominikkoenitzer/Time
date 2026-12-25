@@ -2,7 +2,8 @@
 
 const SAMPLES = 5
 const RESYNC_AFTER_MS = 5 * 60_000
-const ADJUSTMENT_THRESHOLD_MS = 1000
+// Some browsers round both clocks to 100ms, so between two looks they can seem to jump by that much.
+const ADJUSTMENT_THRESHOLD_MS = 150
 const WATCH_INTERVAL_MS = 5000
 // After a failed measurement (offline, a flaky first request) the watchdog
 // tries again this often instead of waiting for the tab to be hidden and shown.
