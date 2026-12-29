@@ -722,6 +722,19 @@ describe("the sync in the browser", () => {
     expect(requests).toBe(5)
   })
 
+  it("does not ask the server while a page whose sync failed is hidden", async () => {
+    vi.stubGlobal("fetch", async () => {
+      requests++
+      throw new TypeError("Failed to fetch")
+    })
+    await startSync()
+    visibility = "hidden"
+
+    await vi.advanceTimersByTimeAsync(30 * 60_000)
+
+    expect(requests).toBe(5)
+  })
+
   it("measures an old result once when the page is hidden and shown during it", async () => {
     answerSlowly()
     await startSync()

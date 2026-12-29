@@ -346,7 +346,9 @@ function startWatchdogs() {
       stepMeasuredAt = performance.now()
       void measure()
     } else if (
+      // A hidden page waits: it measures at once when it is shown again.
       !measuring &&
+      document.visibilityState === "visible" &&
       !lastSync.ok &&
       Date.now() - lastSync.measuredAt > RETRY_AFTER_FAILURE_MS
     ) {
