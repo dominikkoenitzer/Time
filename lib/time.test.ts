@@ -1273,6 +1273,21 @@ describe("getServerTime across a host clock step", () => {
     expect((await getServerTime()).now).toBe(Date.now())
   })
 
+  // ntpd steps a clock that is more than 128ms off, systemd-timesyncd one more than 400ms off.
+  it.each([200, -200, 600, -600])(
+    "re-measures when the host clock is stepped by %ims",
+    async (stepMs) => {
+      hostBehindMs = stepMs
+      const { getServerTime } = await import("./server-time")
+      expect((await getServerTime()).now).toBe(Date.now() + stepMs)
+
+      vi.advanceTimersByTime(60_000)
+      vi.setSystemTime(Date.now() + stepMs)
+      hostBehindMs = 0
+      expect((await getServerTime()).now).toBe(Date.now())
+    }
+  )
+
   it("keeps an NTP measurement while the host clock runs steadily", async () => {
     const createSocket = vi.fn(() => {
       let onMessage: (msg: Buffer) => void = () => {}
