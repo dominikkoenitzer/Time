@@ -147,6 +147,17 @@ describe("the sync against /api/time", () => {
     expect(sync.getDeviceClock()).toEqual({ offsetMs: 5000, errorMs: 20 })
   })
 
+  it("asks the server past any cache", async () => {
+    const asked: RequestInit[] = []
+    await startSync(async (_url, init) => {
+      asked.push(init ?? {})
+      return Response.json({ now: Date.now() })
+    })
+
+    expect(asked.length).toBeGreaterThan(0)
+    for (const init of asked) expect(init.cache).toBe("no-store")
+  })
+
   it("tells subscribers about each measurement until they leave", async () => {
     vi.stubGlobal("fetch", ahead)
     const sync = await import("./clock-sync")
@@ -519,6 +530,17 @@ describe("the sync in the browser", () => {
     expect(sync.getDeviceClock()?.offsetMs).toBeCloseTo(3_602_000, 0)
   })
 
+  it("tells the clock at once when the device clock is turned back", async () => {
+    const sync = await startSync()
+    vi.stubGlobal("fetch", () => new Promise(() => {}))
+    const told = vi.fn()
+    sync.subscribeDeviceClock(told)
+    vi.setSystemTime(Date.now() - 3_600_000)
+    await vi.advanceTimersByTimeAsync(5000)
+
+    expect(told).toHaveBeenCalled()
+  })
+
   it("trusts the wall clock after sleep until the server answers", async () => {
     // Asleep for an hour: the wall clock went on, the monotonic one stood still.
     const sync = await startSync()
@@ -651,6 +673,24 @@ describe("the sync in the browser", () => {
 
     vi.setSystemTime(Date.now() + 60_000)
     await vi.advanceTimersByTimeAsync(100_000)
+
+    expect(Math.abs(sync.correctedNowMs() - trueNow())).toBeLessThan(1)
+  })
+
+  it("measures again as soon as the measurement that saw the step ends", async () => {
+    // Each request takes 6s and the server stamps it halfway.
+    vi.stubGlobal("fetch", async () => {
+      await new Promise((done) => setTimeout(done, 3000))
+      const now = trueNow()
+      await new Promise((done) => setTimeout(done, 3000))
+      return Response.json({ now })
+    })
+    const sync = await startSync()
+    await vi.advanceTimersByTimeAsync(7000)
+
+    // The request in flight ends at 12s, and the first new answer comes at 18s.
+    vi.setSystemTime(Date.now() + 60_000)
+    await vi.advanceTimersByTimeAsync(12_000)
 
     expect(Math.abs(sync.correctedNowMs() - trueNow())).toBeLessThan(1)
   })
@@ -1061,6 +1101,22 @@ describe("getServerTime after a failed lookup", () => {
       later(20)
       const stamp = Date.now() + 1500
       later(20)
+      return new Response(`ts=${stamp / 1000}\n`)
+    })
+    const { getServerTime } = await import("./server-time")
+
+    const time = await getServerTime()
+    expect(time.offsetMs).toBe(1500)
+    expect(time.rttMs).toBe(40)
+  })
+
+  it("keeps the first HTTP answer when the second is slower", async () => {
+    let asked = 0
+    vi.stubGlobal("fetch", async () => {
+      const slow = asked++ > 0
+      later(slow ? 100 : 20)
+      const stamp = Date.now() + (slow ? 1800 : 1500)
+      later(slow ? 100 : 20)
       return new Response(`ts=${stamp / 1000}\n`)
     })
     const { getServerTime } = await import("./server-time")
