@@ -581,6 +581,34 @@ describe("the sync in the browser", () => {
     })
   })
 
+  it("follows a clock set forward by mistake and back again before an answer", async () => {
+    const sync = await startSync()
+    vi.stubGlobal("fetch", async () => {
+      throw new TypeError("Failed to fetch")
+    })
+    vi.setSystemTime(Date.now() + 3_600_000)
+    await vi.advanceTimersByTimeAsync(5000)
+    vi.setSystemTime(Date.now() - 3_600_000)
+    await vi.advanceTimersByTimeAsync(5000)
+
+    expect(Math.abs(sync.correctedNowMs() - trueNow())).toBeLessThan(1)
+  })
+
+  it("takes up a clock turned back while a small turn back waits for its answer", async () => {
+    // The device runs 200ms ahead, so turning it back 200ms makes it look exact.
+    trueBaseMs -= 2200
+    const sync = await startFineSync()
+    vi.stubGlobal("fetch", () => new Promise(() => {}))
+    vi.setSystemTime(Date.now() - 200)
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(sync.getSyncState()).toBe("syncing")
+
+    vi.setSystemTime(Date.now() - 3_600_000)
+    await vi.advanceTimersByTimeAsync(5000)
+
+    expect(Math.abs(sync.correctedNowMs() - trueNow())).toBeLessThan(1)
+  })
+
   it("lets an unchecked server correct a device clock turned forward", async () => {
     const sync = await startSync()
     vi.stubGlobal("fetch", async () =>

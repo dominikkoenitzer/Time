@@ -57,6 +57,8 @@ let remeasure = false
 // variable so the corrected clock never jumps back to raw device time while a
 // re-measurement is in flight.
 let appliedOffsetMs = 0
+// Whether the applied offset still rests on an answer; a jump forward, sleep or a setting, ends that.
+let offsetKnown = false
 
 // Minimal record for the watchdog: whether the last measurement succeeded and
 // when it ran.
@@ -127,6 +129,7 @@ function pickSample(samples: readonly Sample[]): Sample {
 
 /** Move the page to what a sample says. */
 function settle(best: Sample) {
+  offsetKnown = true
   // A clock nobody checked never replaces a checked offset that still holds.
   if (best.checked || !offsetChecked) {
     if (
@@ -183,9 +186,11 @@ function noticeJump(): number {
   if (Math.abs(jumpMs) <= thresholdMs()) return 0
 
   jumps++
+  // A turn back has a known size, so an offset that still rests on an answer takes it up in every state.
+  if (jumpMs > 0) offsetKnown = false
+  else if (offsetKnown) appliedOffsetMs -= jumpMs
   if (state === "checked" || state === "unchecked") {
     if (jumpMs < 0) {
-      appliedOffsetMs -= jumpMs
       if (deviceClock) {
         const offsetMs = deviceClock.offsetMs - jumpMs
         // The size was read off rounded clocks: too close to exact to say so before an answer.
@@ -201,8 +206,8 @@ function noticeJump(): number {
       offsetChecked = false
       deviceClock = null
     }
-    tellListeners()
   }
+  tellListeners()
   return Math.abs(jumpMs)
 }
 
