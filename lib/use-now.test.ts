@@ -79,6 +79,50 @@ describe("useNow", () => {
     expect(shown.at(-1)).toBe(Date.UTC(2026, 0, 1, 12, 0, 7))
   })
 
+  it("keeps one tick a second after a sync", () => {
+    useNow()
+    vi.advanceTimersByTime(200)
+    hook.onSync()
+    vi.advanceTimersByTime(2000)
+
+    expect(shown).toEqual([
+      Date.UTC(2026, 0, 1, 12, 0, 5, 350),
+      Date.UTC(2026, 0, 1, 12, 0, 5, 550),
+      Date.UTC(2026, 0, 1, 12, 0, 6),
+      Date.UTC(2026, 0, 1, 12, 0, 7),
+    ])
+  })
+
+  it("does not flash the second just left after a small step back", () => {
+    useNow()
+    // Ten milliseconds into 12:00:06 the sync moves the time back by 20ms, then by 20ms more.
+    vi.advanceTimersByTime(660)
+    hook.offsetMs = 5230
+    hook.onSync()
+    hook.offsetMs = 5210
+    hook.onSync()
+    vi.advanceTimersByTime(1200)
+
+    expect(shown).toEqual([
+      Date.UTC(2026, 0, 1, 12, 0, 5, 350),
+      Date.UTC(2026, 0, 1, 12, 0, 6),
+      Date.UTC(2026, 0, 1, 12, 0, 6),
+      Date.UTC(2026, 0, 1, 12, 0, 7),
+    ])
+  })
+
+  it("shows a larger step back at once, also into the second before", () => {
+    useNow()
+    // At 12:00:06.050 the time moves back by 950ms, most of a second before the one shown.
+    vi.advanceTimersByTime(700)
+    hook.offsetMs = 4300
+    hook.onSync()
+
+    expect(shown.at(-1)).toBe(Date.UTC(2026, 0, 1, 12, 0, 5, 100))
+    vi.advanceTimersByTime(900)
+    expect(shown.at(-1)).toBe(Date.UTC(2026, 0, 1, 12, 0, 6))
+  })
+
   it("stops ticking once unmounted", () => {
     useNow()
     hook.cleanup()

@@ -20,9 +20,11 @@ export function useNow(): Date | null {
     ensureClockSync()
 
     let timeout: number
+    let shownSecond = 0
 
     const tick = () => {
       const corrected = correctedNowMs()
+      shownSecond = Math.floor(corrected / 1000)
       setNow(new Date(corrected))
       timeout = window.setTimeout(tick, 1000 - (corrected % 1000))
     }
@@ -31,7 +33,13 @@ export function useNow(): Date | null {
     // A new offset moves the face at once, not at the tick timed by the old one.
     const unsubscribe = subscribeDeviceClock(() => {
       window.clearTimeout(timeout)
-      tick()
+      const earlyMs = shownSecond * 1000 - correctedNowMs()
+      // Set back to just before the second on the face: it stays, or the one before would flash up again.
+      if (earlyMs > 0 && earlyMs < 500) {
+        timeout = window.setTimeout(tick, Math.ceil(earlyMs))
+      } else {
+        tick()
+      }
     })
 
     return () => {
