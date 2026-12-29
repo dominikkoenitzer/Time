@@ -6,6 +6,8 @@ const hook = vi.hoisted(() => ({
   setNow: (() => {}) as (now: Date) => void,
   cleanup: () => {},
   ensureClockSync: () => {},
+  offsetMs: 5250,
+  onSync: () => {},
 }))
 
 // Runs the hook outside React: the effect fires at once and every render's state is recorded.
@@ -17,8 +19,12 @@ vi.mock("react", () => ({
 }))
 // The sync found the device 5.25 s behind.
 vi.mock("@/lib/clock-sync", () => ({
-  correctedNowMs: () => Date.now() + 5250,
+  correctedNowMs: () => Date.now() + hook.offsetMs,
   ensureClockSync: () => hook.ensureClockSync(),
+  subscribeDeviceClock: (onChange: () => void) => {
+    hook.onSync = onChange
+    return () => (hook.onSync = () => {})
+  },
 }))
 
 describe("useNow", () => {
@@ -31,6 +37,7 @@ describe("useNow", () => {
     shown.length = 0
     hook.setNow = (now) => shown.push(now.getTime())
     hook.ensureClockSync = vi.fn()
+    hook.offsetMs = 5250
   })
 
   afterEach(() => {
@@ -56,6 +63,20 @@ describe("useNow", () => {
       Date.UTC(2026, 0, 1, 12, 0, 5, 350),
       Date.UTC(2026, 0, 1, 12, 0, 6),
     ])
+  })
+
+  it("moves to the new second as soon as the sync moves the clock", () => {
+    useNow()
+    vi.advanceTimersByTime(100)
+    // A quicker answer finds the device 600ms further behind: corrected 12:00:06.050.
+    hook.offsetMs = 5850
+    hook.onSync()
+    expect(shown.at(-1)).toBe(Date.UTC(2026, 0, 1, 12, 0, 6, 50))
+
+    vi.advanceTimersByTime(949)
+    expect(shown).toHaveLength(2)
+    vi.advanceTimersByTime(1)
+    expect(shown.at(-1)).toBe(Date.UTC(2026, 0, 1, 12, 0, 7))
   })
 
   it("stops ticking once unmounted", () => {

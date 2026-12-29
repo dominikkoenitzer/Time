@@ -2,7 +2,11 @@
 
 import * as React from "react"
 
-import { correctedNowMs, ensureClockSync } from "@/lib/clock-sync"
+import {
+  correctedNowMs,
+  ensureClockSync,
+  subscribeDeviceClock,
+} from "@/lib/clock-sync"
 
 /**
  * The current server-corrected time, ticking at the beginning of every
@@ -24,8 +28,16 @@ export function useNow(): Date | null {
     }
 
     tick()
+    // A new offset moves the face at once, not at the tick timed by the old one.
+    const unsubscribe = subscribeDeviceClock(() => {
+      window.clearTimeout(timeout)
+      tick()
+    })
 
-    return () => window.clearTimeout(timeout)
+    return () => {
+      window.clearTimeout(timeout)
+      unsubscribe()
+    }
   }, [])
 
   return now
