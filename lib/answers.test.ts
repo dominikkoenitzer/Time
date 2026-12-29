@@ -155,6 +155,67 @@ describe("the page against a server time answer it cannot use", () => {
     expect(sync.correctedNowMs()).toBe(Date.now() + 3_600_050)
   })
 
+  it("moves the clock on a resync once a request runs into the time limit, not after four more", async () => {
+    const sync = await startSync(
+      after(100, 4950),
+      after(100, 4950),
+      after(100, 4950),
+      after(100, 4950),
+      after(100, 4950),
+      after(100, 9950),
+      after(60_000, 0)
+    )
+    await vi.advanceTimersByTimeAsync(5 * 100)
+    expect(sync.correctedNowMs()).toBe(Date.now() + 5000)
+
+    // The resync starts at 305 s; its second request is given up at 315.1 s.
+    await vi.advanceTimersByTimeAsync(315_200 - 500)
+    expect(sync.correctedNowMs()).toBe(Date.now() + 10_000)
+  })
+
+  it("counts the first answer at once when it comes after a failed sync", async () => {
+    const lost: Fetch = async () => {
+      throw new TypeError("Failed to fetch")
+    }
+    const sync = await startSync(
+      lost,
+      lost,
+      lost,
+      lost,
+      lost,
+      after(100, 4950),
+      after(60_000, 0)
+    )
+    expect(sync.getSyncState()).toBe("failed")
+
+    // The retry starts at 35 s and its first answer comes 100ms later.
+    await vi.advanceTimersByTimeAsync(35_200)
+    expect(sync.correctedNowMs()).toBe(Date.now() + 5000)
+    expect(sync.getSyncState()).toBe("checked")
+  })
+
+  it("lets a quicker answer replace a slow one from a server that checked nothing", async () => {
+    const unchecked =
+      (ms: number, aheadMs: number): Fetch =>
+      () =>
+        new Promise((resolve) =>
+          setTimeout(
+            () =>
+              resolve(
+                Response.json({
+                  now: Date.now() + aheadMs,
+                  source: "uncorrected",
+                })
+              ),
+            ms
+          )
+        )
+    const sync = await startSync(unchecked(400, 5200), unchecked(100, 4950))
+    await vi.advanceTimersByTimeAsync(400 + 4 * 100)
+
+    expect(sync.correctedNowMs()).toBe(Date.now() + 5000)
+  })
+
   it("is not moved by a server whose answers go back in time", async () => {
     const sync = await startSync(
       after(100, 4950),

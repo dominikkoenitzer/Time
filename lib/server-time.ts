@@ -29,8 +29,8 @@ const REFRESH_AFTER_MS = 5 * 60_000
 // After a failed lookup the host clock is served this long before the next try.
 const RETRY_AFTER_FAILURE_MS = 30_000
 
-// Wall and monotonic time apart by more than this since a measurement means the host clock was stepped.
-const STEP_TOLERANCE_MS = 1000
+// Wall and monotonic time apart by more than this since a measurement means the host clock was stepped; ntpd steps from 128ms.
+const STEP_TOLERANCE_MS = 100
 
 // Seconds between the NTP epoch (1900-01-01) and the Unix epoch (1970-01-01).
 const NTP_UNIX_EPOCH_DIFF = 2_208_988_800

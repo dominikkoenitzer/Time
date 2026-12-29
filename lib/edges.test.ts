@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import {
   formatLongDate,
@@ -177,23 +177,33 @@ describe.each(Object.entries(ZONES))("the clock in %s", (name, zone) => {
     expect(after).not.toBe(before)
   })
 
-  // The page passes no zone and reads the offset from the Date, so this part needs TZ set to the zone.
-  it.runIf(process.env.TZ === name).each(instantsOf(zone))(
-    "shows the right time and offset as the device's own zone %s",
-    (_, ms, offset) => {
-      const date = new Date(ms)
-      const want = expectedWall(ms, offset)
-      const sign = offset < 0 ? "-" : "+"
-      const size = Math.abs(offset)
+  // The page passes no zone and reads the offset from the Date, so this part runs with TZ set to the zone.
+  describe("as the device's own zone", () => {
+    beforeEach(() => {
+      vi.stubEnv("TZ", name)
+    })
 
-      expect(getWallClock(date)).toEqual(want)
-      expect(formatLongDate(date)).toBe(
-        `${want.weekday}, ${want.day} ${MONTHS[want.month - 1]} ${want.year}`
-      )
-      expect(formatUtcOffset(-date.getTimezoneOffset())).toBe(
-        `UTC${sign}${pad(Math.floor(size / 60))}:${pad(size % 60)}`
-      )
-      expect(getTimeZoneName(date)).toBe(getTimeZoneName(date, name))
-    }
-  )
+    afterEach(() => {
+      vi.unstubAllEnvs()
+    })
+
+    it.each(instantsOf(zone))(
+      "shows the right time and offset as the device's own zone %s",
+      (_, ms, offset) => {
+        const date = new Date(ms)
+        const want = expectedWall(ms, offset)
+        const sign = offset < 0 ? "-" : "+"
+        const size = Math.abs(offset)
+
+        expect(getWallClock(date)).toEqual(want)
+        expect(formatLongDate(date)).toBe(
+          `${want.weekday}, ${want.day} ${MONTHS[want.month - 1]} ${want.year}`
+        )
+        expect(formatUtcOffset(-date.getTimezoneOffset())).toBe(
+          `UTC${sign}${pad(Math.floor(size / 60))}:${pad(size % 60)}`
+        )
+        expect(getTimeZoneName(date)).toBe(getTimeZoneName(date, name))
+      }
+    )
+  })
 })

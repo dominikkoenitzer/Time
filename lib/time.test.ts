@@ -147,6 +147,17 @@ describe("the sync against /api/time", () => {
     expect(sync.getDeviceClock()).toEqual({ offsetMs: 5000, errorMs: 20 })
   })
 
+  it("asks the server past any cache", async () => {
+    const asked: RequestInit[] = []
+    await startSync(async (_url, init) => {
+      asked.push(init ?? {})
+      return Response.json({ now: Date.now() })
+    })
+
+    expect(asked.length).toBeGreaterThan(0)
+    for (const init of asked) expect(init.cache).toBe("no-store")
+  })
+
   it("tells subscribers about each measurement until they leave", async () => {
     vi.stubGlobal("fetch", ahead)
     const sync = await import("./clock-sync")
@@ -519,6 +530,17 @@ describe("the sync in the browser", () => {
     expect(sync.getDeviceClock()?.offsetMs).toBeCloseTo(3_602_000, 0)
   })
 
+  it("tells the clock at once when the device clock is turned back", async () => {
+    const sync = await startSync()
+    vi.stubGlobal("fetch", () => new Promise(() => {}))
+    const told = vi.fn()
+    sync.subscribeDeviceClock(told)
+    vi.setSystemTime(Date.now() - 3_600_000)
+    await vi.advanceTimersByTimeAsync(5000)
+
+    expect(told).toHaveBeenCalled()
+  })
+
   it("trusts the wall clock after sleep until the server answers", async () => {
     // Asleep for an hour: the wall clock went on, the monotonic one stood still.
     const sync = await startSync()
@@ -581,6 +603,34 @@ describe("the sync in the browser", () => {
     })
   })
 
+  it("follows a clock set forward by mistake and back again before an answer", async () => {
+    const sync = await startSync()
+    vi.stubGlobal("fetch", async () => {
+      throw new TypeError("Failed to fetch")
+    })
+    vi.setSystemTime(Date.now() + 3_600_000)
+    await vi.advanceTimersByTimeAsync(5000)
+    vi.setSystemTime(Date.now() - 3_600_000)
+    await vi.advanceTimersByTimeAsync(5000)
+
+    expect(Math.abs(sync.correctedNowMs() - trueNow())).toBeLessThan(1)
+  })
+
+  it("takes up a clock turned back while a small turn back waits for its answer", async () => {
+    // The device runs 200ms ahead, so turning it back 200ms makes it look exact.
+    trueBaseMs -= 2200
+    const sync = await startFineSync()
+    vi.stubGlobal("fetch", () => new Promise(() => {}))
+    vi.setSystemTime(Date.now() - 200)
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(sync.getSyncState()).toBe("syncing")
+
+    vi.setSystemTime(Date.now() - 3_600_000)
+    await vi.advanceTimersByTimeAsync(5000)
+
+    expect(Math.abs(sync.correctedNowMs() - trueNow())).toBeLessThan(1)
+  })
+
   it("lets an unchecked server correct a device clock turned forward", async () => {
     const sync = await startSync()
     vi.stubGlobal("fetch", async () =>
@@ -623,6 +673,24 @@ describe("the sync in the browser", () => {
 
     vi.setSystemTime(Date.now() + 60_000)
     await vi.advanceTimersByTimeAsync(100_000)
+
+    expect(Math.abs(sync.correctedNowMs() - trueNow())).toBeLessThan(1)
+  })
+
+  it("measures again as soon as the measurement that saw the step ends", async () => {
+    // Each request takes 6s and the server stamps it halfway.
+    vi.stubGlobal("fetch", async () => {
+      await new Promise((done) => setTimeout(done, 3000))
+      const now = trueNow()
+      await new Promise((done) => setTimeout(done, 3000))
+      return Response.json({ now })
+    })
+    const sync = await startSync()
+    await vi.advanceTimersByTimeAsync(7000)
+
+    // The request in flight ends at 12s, and the first new answer comes at 18s.
+    vi.setSystemTime(Date.now() + 60_000)
+    await vi.advanceTimersByTimeAsync(12_000)
 
     expect(Math.abs(sync.correctedNowMs() - trueNow())).toBeLessThan(1)
   })
@@ -686,6 +754,19 @@ describe("the sync in the browser", () => {
   })
 
   it("does not ask the server while the page is hidden", async () => {
+    await startSync()
+    visibility = "hidden"
+
+    await vi.advanceTimersByTimeAsync(30 * 60_000)
+
+    expect(requests).toBe(5)
+  })
+
+  it("does not ask the server while a page whose sync failed is hidden", async () => {
+    vi.stubGlobal("fetch", async () => {
+      requests++
+      throw new TypeError("Failed to fetch")
+    })
     await startSync()
     visibility = "hidden"
 
@@ -1029,6 +1110,22 @@ describe("getServerTime after a failed lookup", () => {
     expect(time.rttMs).toBe(40)
   })
 
+  it("keeps the first HTTP answer when the second is slower", async () => {
+    let asked = 0
+    vi.stubGlobal("fetch", async () => {
+      const slow = asked++ > 0
+      later(slow ? 100 : 20)
+      const stamp = Date.now() + (slow ? 1800 : 1500)
+      later(slow ? 100 : 20)
+      return new Response(`ts=${stamp / 1000}\n`)
+    })
+    const { getServerTime } = await import("./server-time")
+
+    const time = await getServerTime()
+    expect(time.offsetMs).toBe(1500)
+    expect(time.rttMs).toBe(40)
+  })
+
   it("keeps the first HTTP answer when the second request fails", async () => {
     const fetch = vi
       .fn()
@@ -1272,6 +1369,21 @@ describe("getServerTime across a host clock step", () => {
     hostBehindMs = 0
     expect((await getServerTime()).now).toBe(Date.now())
   })
+
+  // ntpd steps a clock that is more than 128ms off, systemd-timesyncd one more than 400ms off.
+  it.each([200, -200, 600, -600])(
+    "re-measures when the host clock is stepped by %ims",
+    async (stepMs) => {
+      hostBehindMs = stepMs
+      const { getServerTime } = await import("./server-time")
+      expect((await getServerTime()).now).toBe(Date.now() + stepMs)
+
+      vi.advanceTimersByTime(60_000)
+      vi.setSystemTime(Date.now() + stepMs)
+      hostBehindMs = 0
+      expect((await getServerTime()).now).toBe(Date.now())
+    }
+  )
 
   it("keeps an NTP measurement while the host clock runs steadily", async () => {
     const createSocket = vi.fn(() => {
