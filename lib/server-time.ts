@@ -217,15 +217,19 @@ function quickest(answers: Offset[]): Offset {
 
 /**
  * Best available offset. Every NTP server is asked and each is waited for at
- * most NTP_TIMEOUT_MS. One answer alone is taken; several must agree, and when
- * none do, the HTTP clock breaks the tie. With no NTP answer, HTTP alone.
+ * most NTP_TIMEOUT_MS. One answer alone is taken; of several, those that agree
+ * with the most others count, and when none agree, the HTTP clock breaks the
+ * tie. With no NTP answer, HTTP alone.
  */
 async function measureOffset(): Promise<Offset | null> {
   const ntp = (await Promise.allSettled(NTP_SERVERS.map(queryNtp)))
     .filter((r) => r.status === "fulfilled")
     .map((r) => r.value)
   if (ntp.length === 1) return ntp[0]
-  const agreed = ntp.filter((a) => ntp.some((b) => b !== a && agree(a, b)))
+  // Only the answers that agree with the most others count, so a quick one cannot pass on a slow one's wide margin alone.
+  const votes = ntp.map((a) => ntp.filter((b) => b !== a && agree(a, b)).length)
+  const most = Math.max(0, ...votes)
+  const agreed = ntp.filter((_, i) => most > 0 && votes[i] === most)
   if (agreed.length > 0) return quickest(agreed)
 
   let http: Offset

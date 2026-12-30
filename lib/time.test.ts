@@ -1484,6 +1484,18 @@ describe("getServerTime when the NTP servers disagree", () => {
     expect(time.offsetMs).toBe(0)
   })
 
+  it("does not let a quick server through on the doubt of a slow one", async () => {
+    // Cloudflare agrees only with Google's wide margin; Google agrees with both.
+    servers = {
+      "time.cloudflare.com": { aheadMs: 1640, rttMs: 10 },
+      "time.google.com": { aheadMs: 1500, rttMs: 300 },
+      "pool.ntp.org": { aheadMs: 1500, rttMs: 20 },
+    }
+    const time = await lookUp()
+    expect(time.offsetMs).toBe(1500)
+    expect(time.source).toBe("ntp:time.google.com")
+  })
+
   it("takes the quickest of servers that agree", async () => {
     servers = {
       "time.cloudflare.com": { aheadMs: 1502, rttMs: 30 },
