@@ -1149,6 +1149,61 @@ describe("getServerTime after a failed lookup", () => {
     expect(fetch).toHaveBeenCalledTimes(2)
   })
 
+  it("keeps the last measurement when a later lookup fails, with a margin grown by its age", async () => {
+    const fetch = vi.fn().mockImplementation(answer)
+    vi.stubGlobal("fetch", fetch)
+    const { getServerTime } = await import("./server-time")
+
+    expect((await getServerTime()).offsetMs).toBe(1500)
+    later(5 * 60_000)
+    fetch.mockRejectedValue(new Error("offline"))
+    const time = await getServerTime()
+    expect(time.source).toBe("http:cloudflare")
+    expect(time.now).toBe(Date.now() + 1500)
+    // Half the round trip is the margin; a host clock drifting 50 millionths moves 15ms in five minutes.
+    expect(time.rttMs / 2).toBeGreaterThanOrEqual(15)
+
+    // Still down half a minute on: asked again, kept again, the margin grown again.
+    later(30_000)
+    const again = await getServerTime()
+    expect(fetch).toHaveBeenCalledTimes(4)
+    expect(again.now).toBe(Date.now() + 1500)
+    expect(again.rttMs / 2).toBeGreaterThanOrEqual(16.5)
+  })
+
+  it("asks again half a minute after a failed lookup, not five minutes", async () => {
+    const fetch = vi.fn().mockImplementation(answer)
+    vi.stubGlobal("fetch", fetch)
+    const { getServerTime } = await import("./server-time")
+
+    await getServerTime()
+    later(5 * 60_000)
+    fetch.mockRejectedValueOnce(new Error("offline"))
+    await getServerTime()
+    expect(fetch).toHaveBeenCalledTimes(3)
+    later(29_000)
+    await getServerTime()
+    expect(fetch).toHaveBeenCalledTimes(3)
+    later(1_000)
+    const time = await getServerTime()
+    expect(fetch).toHaveBeenCalledTimes(5)
+    expect(time.rttMs).toBe(0)
+  })
+
+  it("drops the last measurement when the host clock was stepped since", async () => {
+    const fetch = vi.fn().mockImplementation(answer)
+    vi.stubGlobal("fetch", fetch)
+    const { getServerTime } = await import("./server-time")
+
+    await getServerTime()
+    later(60_000)
+    vi.setSystemTime(Date.now() + 1500)
+    fetch.mockRejectedValue(new Error("offline"))
+    const time = await getServerTime()
+    expect(time.source).toBe("uncorrected")
+    expect(time.now).toBe(Date.now())
+  })
+
   it("still trusts a real measurement for five minutes", async () => {
     const fetch = vi.fn().mockImplementation(answer)
     vi.stubGlobal("fetch", fetch)

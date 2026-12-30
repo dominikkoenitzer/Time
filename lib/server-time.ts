@@ -13,7 +13,8 @@ import dgram from "node:dgram"
  *
  * NTP is queried over UDP (sub-10ms accuracy). If UDP egress is blocked, we
  * fall back to Cloudflare's HTTP time beacon (tens-of-ms accuracy), and if
- * everything is unreachable we degrade to the raw host clock.
+ * everything is unreachable we keep the last measurement while the host clock
+ * has not been stepped, or else degrade to the raw host clock.
  */
 
 const NTP_SERVERS = ["time.cloudflare.com", "time.google.com", "pool.ntp.org"]
@@ -26,11 +27,14 @@ const HTTP_TIMEOUT_MS = 1200
 // virtually every request a cache hit.
 const REFRESH_AFTER_MS = 5 * 60_000
 
-// After a failed lookup the host clock is served this long before the next try.
+// After a failed lookup the last measurement, or else the host clock, is served this long before the next try.
 const RETRY_AFTER_FAILURE_MS = 30_000
 
 // Wall and monotonic time apart by more than this since a measurement means the host clock was stepped; ntpd steps from 128ms.
 const STEP_TOLERANCE_MS = 100
+
+// The most a host clock is taken to drift, 50 millionths, while a measurement is kept after a failed lookup.
+const MAX_DRIFT = 50e-6
 
 // Seconds between the NTP epoch (1900-01-01) and the Unix epoch (1970-01-01).
 const NTP_UNIX_EPOCH_DIFF = 2_208_988_800
@@ -40,7 +44,7 @@ export interface ServerTime {
   now: number
   /** How far the host clock is from true time (negative = host is ahead). */
   offsetMs: number
-  /** Round-trip to the time source for the winning measurement. */
+  /** Round-trip to the time source for the winning measurement, widened by the host's possible drift once a later lookup failed. */
   rttMs: number
   /** Where the offset came from: `ntp:<host>`, `http:cloudflare`, or `uncorrected`. */
   source: string
@@ -52,6 +56,8 @@ interface Offset {
   at: number
   mono: number
   source: string
+  /** When a lookup last failed while this earlier measurement was kept. */
+  failedAt?: number
 }
 
 let cached: Offset | null = null
@@ -209,29 +215,38 @@ async function measureOffset(): Promise<Offset | null> {
   }
 }
 
+/** Whether the host clock was stepped since a measurement: wall and monotonic time no longer moved together. */
+function steppedSince(offset: Offset): boolean {
+  const age = Date.now() - offset.at
+  return Math.abs(age - (performance.now() - offset.mono)) > STEP_TOLERANCE_MS
+}
+
 async function getOffset(): Promise<Offset> {
-  const trustedFor =
-    cached?.source === "uncorrected" ? RETRY_AFTER_FAILURE_MS : REFRESH_AFTER_MS
   if (cached) {
-    const age = Date.now() - cached.at
-    const stepped =
-      Math.abs(age - (performance.now() - cached.mono)) > STEP_TOLERANCE_MS
-    if (age < trustedFor && !stepped) return cached
+    const failed = cached.source === "uncorrected" || cached.failedAt != null
+    const trustedFor = failed ? RETRY_AFTER_FAILURE_MS : REFRESH_AFTER_MS
+    const age = Date.now() - (cached.failedAt ?? cached.at)
+    if (age < trustedFor && !steppedSince(cached)) return cached
   }
 
   // Coalesce concurrent refreshes into a single measurement.
   if (!inFlight) {
+    const last = cached
     inFlight = measureOffset()
-      .then(
-        (result) =>
-          result ?? {
-            offsetMs: 0,
-            rttMs: 0,
-            at: Date.now(),
-            mono: performance.now(),
-            source: "uncorrected",
-          }
-      )
+      .then((result) => {
+        if (result) return result
+        // A failed lookup keeps a real measurement for as long as the host clock has not been stepped.
+        if (last && last.source !== "uncorrected" && !steppedSince(last)) {
+          return { ...last, failedAt: Date.now() }
+        }
+        return {
+          offsetMs: 0,
+          rttMs: 0,
+          at: Date.now(),
+          mono: performance.now(),
+          source: "uncorrected",
+        }
+      })
       .finally(() => {
         inFlight = null
       })
@@ -244,10 +259,15 @@ async function getOffset(): Promise<Offset> {
 /** Current true time and the diagnostics behind it. */
 export async function getServerTime(): Promise<ServerTime> {
   const offset = await getOffset()
+  // Half the round trip is the margin, so it grows by twice the drift since the measurement.
+  const driftMs =
+    offset.failedAt == null
+      ? 0
+      : 2 * MAX_DRIFT * (performance.now() - offset.mono)
   return {
     now: Date.now() + offset.offsetMs,
     offsetMs: offset.offsetMs,
-    rttMs: offset.rttMs,
+    rttMs: offset.rttMs + driftMs,
     source: offset.source,
   }
 }
