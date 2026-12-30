@@ -1507,6 +1507,18 @@ describe("getServerTime when the NTP servers disagree", () => {
     expect(time.rttMs).toBe(20)
   })
 
+  it("does not wait for a silent server once two others lie close together", async () => {
+    servers = {
+      "time.cloudflare.com": { aheadMs: 1500, rttMs: 30 },
+      "time.google.com": { aheadMs: 1504, rttMs: 40 },
+    }
+    const { getServerTime } = await import("./server-time")
+    let time: Awaited<ReturnType<typeof getServerTime>> | null = null
+    void getServerTime().then((answer) => (time = answer))
+    await vi.advanceTimersByTimeAsync(50)
+    expect(time).toMatchObject({ offsetMs: 1500, rttMs: 30 })
+  })
+
   it("still uses a single server that answers, within the 800ms wait", async () => {
     servers = { "pool.ntp.org": { aheadMs: 1500, rttMs: 30 } }
     const { getServerTime } = await import("./server-time")

@@ -216,15 +216,34 @@ function quickest(answers: Offset[]): Offset {
 }
 
 /**
- * Best available offset. Every NTP server is asked and each is waited for at
- * most NTP_TIMEOUT_MS. One answer alone is taken; of several, those that agree
- * with the most others count, and when none agree, the HTTP clock breaks the
- * tie. With no NTP answer, HTTP alone.
+ * The NTP answers, each waited for at most NTP_TIMEOUT_MS. Two that lie within
+ * the stamps' resolution of each other settle it, so one silent server does not
+ * hold up the page; two that agree only by their wide margins do not.
+ */
+function askNtpServers(): Promise<Offset[]> {
+  return new Promise((resolve) => {
+    const answers: Offset[] = []
+    const asked = NTP_SERVERS.map(async (host) => {
+      const answer = await queryNtp(host).catch(() => null)
+      if (!answer) return
+      const settled = answers.some(
+        (other) =>
+          Math.abs(other.offsetMs - answer.offsetMs) <= AGREEMENT_SLACK_MS
+      )
+      answers.push(answer)
+      if (settled) resolve([...answers])
+    })
+    void Promise.all(asked).then(() => resolve(answers))
+  })
+}
+
+/**
+ * Best available offset from the NTP servers that answer. One answer alone is
+ * taken; of several, those that agree with the most others count, and when none
+ * agree, the HTTP clock breaks the tie. With no NTP answer, HTTP alone.
  */
 async function measureOffset(): Promise<Offset | null> {
-  const ntp = (await Promise.allSettled(NTP_SERVERS.map(queryNtp)))
-    .filter((r) => r.status === "fulfilled")
-    .map((r) => r.value)
+  const ntp = await askNtpServers()
   if (ntp.length === 1) return ntp[0]
   // Only the answers that agree with the most others count, so a quick one cannot pass on a slow one's wide margin alone.
   const votes = ntp.map((a) => ntp.filter((b) => b !== a && agree(a, b)).length)
