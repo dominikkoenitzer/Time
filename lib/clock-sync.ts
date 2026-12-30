@@ -17,6 +17,8 @@ const RETRY_AFTER_FAILURE_MS = 30_000
 const REQUEST_TIMEOUT_MS = 10_000
 // An answer less sure than this moves the clock only when it disagrees with it by more than its own doubt.
 const DOUBT_LIMIT_MS = 500
+// The most a device clock is taken to drift, 50 millionths, once a resync has failed or an old answer is shown again.
+const MAX_DRIFT = 50e-6
 
 export interface SyncSample {
   offsetMs: number
@@ -81,8 +83,10 @@ let offsetChecked = false
  * What the last good measurement found about the device's own clock, for the
  * caption that shows it: the offset (server minus device) and the most it can
  * be wrong by, half the winning round trip plus half the server's own to its
- * time source. Null until one has succeeded, and null while the server
- * answers with a clock it could not check.
+ * time source, plus what the device may have drifted since once a resync has
+ * failed or the page is shown again with an old answer. Null until one has
+ * succeeded, and null while the server answers with a clock it could not
+ * check.
  */
 export interface DeviceClock {
   offsetMs: number
@@ -90,6 +94,10 @@ export interface DeviceClock {
 }
 
 let deviceClock: DeviceClock | null = null
+// The margin of the answer behind deviceClock, the monotonic time it came, and whether a sync has failed since.
+let answerErrorMs = 0
+let answerMono = 0
+let answerAging = false
 const listeners = new Set<() => void>()
 
 /** For useSyncExternalStore: called when the device clock or the state changes. */
@@ -145,6 +153,18 @@ function settle(best: Sample) {
   deviceClock = best.checked
     ? { offsetMs: best.offsetMs, errorMs: best.errorMs }
     : null
+  answerErrorMs = best.errorMs
+  answerMono = performance.now()
+  answerAging = false
+  tellListeners()
+}
+
+/** While no resync succeeds, the margin grows with the age of the last answer. */
+function widenMargin() {
+  if (!answerAging || !deviceClock) return
+  const errorMs = answerErrorMs + MAX_DRIFT * (performance.now() - answerMono)
+  if (errorMs === deviceClock.errorMs) return
+  deviceClock = { ...deviceClock, errorMs }
   tellListeners()
 }
 
@@ -321,6 +341,8 @@ async function measure() {
       state = "failed"
       tellListeners()
     }
+    answerAging = true
+    widenMargin()
   } finally {
     measuring = false
     if (remeasure) {
@@ -335,6 +357,7 @@ function startWatchdogs() {
   baseline = Date.now() - lastMono
 
   window.setInterval(() => {
+    widenMargin()
     const jumpMs = noticeJump()
     if (jumpMs > 0) stepWaiting = true
     const sinceStepMs = performance.now() - stepMeasuredAt
@@ -367,8 +390,13 @@ function startWatchdogs() {
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState !== "visible") return
 
-    const stale =
-      !lastSync.ok || Date.now() - lastSync.measuredAt > RESYNC_AFTER_MS
+    const old =
+      lastSync.ok && Date.now() - lastSync.measuredAt > RESYNC_AFTER_MS
+    // Shown again with an old answer: its margin grows with its age until the resync answers.
+    if (old) answerAging = true
+    widenMargin()
+
+    const stale = !lastSync.ok || old
 
     if (stale && !measuring) void measure()
   })

@@ -304,6 +304,36 @@ describe("the sync against /api/time", () => {
     expect(sync.getDeviceClock()).toBeNull()
   })
 
+  it("widens the margin with the age of the answer while it cannot sync", async () => {
+    // The device's clocks run 50 millionths slow against true time.
+    const startTrue = Date.now()
+    const startMono = performance.now()
+    const trueNow = () =>
+      startTrue + (performance.now() - startMono) * (1 + 50e-6)
+    let online = true
+    const sync = await startSync(async () => {
+      if (!online) throw new TypeError("Failed to fetch")
+      return Response.json({ now: trueNow() })
+    })
+    expect(sync.getDeviceClock()?.errorMs).toBe(0)
+
+    online = false
+    for (const hours of [1, 8]) {
+      await vi.advanceTimersByTimeAsync(
+        hours * 3_600_000 - (performance.now() - startMono)
+      )
+      const errorMs = Math.abs(trueNow() - sync.correctedNowMs())
+      expect(errorMs).toBeGreaterThan(hours * 170)
+      expect(sync.getDeviceClock()?.errorMs).toBeGreaterThanOrEqual(errorMs)
+    }
+
+    // Back online, the next answer brings the margin back down.
+    online = true
+    await vi.advanceTimersByTimeAsync(35_000)
+    expect(sync.getDeviceClock()?.errorMs).toBe(0)
+    expect(Math.abs(trueNow() - sync.correctedNowMs())).toBeLessThan(1)
+  })
+
   it.each([
     ["a hung request", hung],
     ["a reply whose body stalls", stalled],
@@ -398,6 +428,34 @@ describe("the sync in the browser", () => {
     await vi.advanceTimersByTimeAsync(60_000)
 
     expect(requests).toBe(5)
+  })
+
+  it("widens the margin of an old answer when the page is shown again", async () => {
+    // The device's clocks run 50 millionths slow against true time.
+    const startTrue = trueNow()
+    const startMono = performance.now()
+    const driftedNow = () =>
+      startTrue + (performance.now() - startMono) * (1 + 50e-6)
+    vi.stubGlobal("fetch", async () => Response.json({ now: driftedNow() }))
+    const sync = await startSync()
+    expect(sync.getDeviceClock()?.errorMs).toBe(0)
+
+    visibility = "hidden"
+    onVisibilityChange()
+    await vi.advanceTimersByTimeAsync(8 * 3_600_000)
+    // Shown again on a network that holds every request open.
+    vi.stubGlobal(
+      "fetch",
+      (_url: string, init?: RequestInit) =>
+        new Promise((_resolve, reject) =>
+          init?.signal?.addEventListener("abort", () => reject(new Error()))
+        )
+    )
+    visibility = "visible"
+    onVisibilityChange()
+    const errorMs = Math.abs(driftedNow() - sync.correctedNowMs())
+    expect(errorMs).toBeGreaterThan(1400)
+    expect(sync.getDeviceClock()?.errorMs).toBeGreaterThanOrEqual(errorMs)
   })
 
   it("measures once after the device clock is stepped", async () => {
