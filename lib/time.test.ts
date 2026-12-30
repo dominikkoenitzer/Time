@@ -1327,6 +1327,126 @@ describe("getServerTime from an NTP reply", () => {
   })
 })
 
+describe("getServerTime when the NTP servers disagree", () => {
+  // Per server: how far its clock is ahead of the host, and its round trip; no entry means no reply.
+  let servers: Record<string, { aheadMs: number; rttMs: number }> = {}
+  let httpAheadMs: number | null = 1500
+
+  /** An NTP reply stamped in and out at `ms`. */
+  const ntpReply = (ms: number) => {
+    const msg = Buffer.alloc(48)
+    msg[0] = 0x24
+    msg[1] = 1
+    for (const at of [32, 40]) {
+      msg.writeUInt32BE(Math.floor(ms / 1000) + 2_208_988_800, at)
+      msg.writeUInt32BE(((ms % 1000) / 1000) * 2 ** 32, at + 4)
+    }
+    return msg
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers({
+      toFake: ["Date", "performance", "setTimeout", "clearTimeout"],
+    })
+    vi.advanceTimersByTime(60 * 60_000)
+    vi.setSystemTime(Date.UTC(2026, 0, 1))
+    vi.resetModules()
+    httpAheadMs = 1500
+    vi.stubGlobal("fetch", async () => {
+      if (httpAheadMs === null) throw new TypeError("offline")
+      return new Response(`ts=${(Date.now() + httpAheadMs) / 1000}\n`)
+    })
+    vi.doMock("node:dgram", () => ({
+      default: {
+        createSocket: () => {
+          let onMessage: (msg: Buffer) => void = () => {}
+          return {
+            once: (event: string, listener: (msg: Buffer) => void) => {
+              if (event === "message") onMessage = listener
+            },
+            close: () => {},
+            send: (...args: unknown[]) => {
+              ;(args[3] as (err: Error | null) => void)(null)
+              const server = servers[args[2] as string]
+              if (!server) return
+              // Stamped halfway through the round trip.
+              setTimeout(() => {
+                const reply = ntpReply(Date.now() + server.aheadMs)
+                setTimeout(() => onMessage(reply), server.rttMs / 2)
+              }, server.rttMs / 2)
+            },
+          }
+        },
+      },
+    }))
+  })
+
+  afterEach(() => {
+    vi.doUnmock("node:dgram")
+    vi.unstubAllGlobals()
+    vi.useRealTimers()
+  })
+
+  async function lookUp() {
+    const { getServerTime } = await import("./server-time")
+    const time = getServerTime()
+    await vi.advanceTimersByTimeAsync(1000)
+    return time
+  }
+
+  it("does not believe the first server alone when the other two agree", async () => {
+    servers = {
+      "time.cloudflare.com": { aheadMs: 90_000, rttMs: 10 },
+      "time.google.com": { aheadMs: 1500, rttMs: 40 },
+      "pool.ntp.org": { aheadMs: 1500, rttMs: 60 },
+    }
+    const time = await lookUp()
+    expect(time.offsetMs).toBe(1500)
+    expect(time.source).toBe("ntp:time.google.com")
+  })
+
+  it("asks HTTP when two servers disagree, and keeps the one it agrees with", async () => {
+    servers = {
+      "time.cloudflare.com": { aheadMs: 90_000, rttMs: 10 },
+      "time.google.com": { aheadMs: 1500, rttMs: 40 },
+    }
+    const time = await lookUp()
+    expect(time.offsetMs).toBe(1500)
+    expect(time.source).toBe("ntp:time.google.com")
+  })
+
+  it("calls the time unchecked when two servers disagree and nothing breaks the tie", async () => {
+    servers = {
+      "time.cloudflare.com": { aheadMs: 90_000, rttMs: 10 },
+      "time.google.com": { aheadMs: 1500, rttMs: 40 },
+    }
+    httpAheadMs = null
+    const time = await lookUp()
+    expect(time.source).toBe("uncorrected")
+    expect(time.offsetMs).toBe(0)
+  })
+
+  it("takes the quickest of servers that agree", async () => {
+    servers = {
+      "time.cloudflare.com": { aheadMs: 1502, rttMs: 30 },
+      "time.google.com": { aheadMs: 1500, rttMs: 20 },
+      "pool.ntp.org": { aheadMs: 1504, rttMs: 50 },
+    }
+    const time = await lookUp()
+    expect(time.offsetMs).toBe(1500)
+    expect(time.rttMs).toBe(20)
+  })
+
+  it("still uses a single server that answers, within the 800ms wait", async () => {
+    servers = { "pool.ntp.org": { aheadMs: 1500, rttMs: 30 } }
+    const { getServerTime } = await import("./server-time")
+    let time: Awaited<ReturnType<typeof getServerTime>> | null = null
+    void getServerTime().then((answer) => (time = answer))
+    await vi.advanceTimersByTimeAsync(800)
+    expect(time).toMatchObject({ offsetMs: 1500, source: "ntp:pool.ntp.org" })
+  })
+})
+
 describe("GET /api/time", () => {
   const time = {
     now: Date.UTC(2026, 0, 1),

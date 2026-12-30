@@ -22,6 +22,9 @@ const NTP_PORT = 123
 const NTP_TIMEOUT_MS = 800
 const HTTP_TIMEOUT_MS = 1200
 
+// Clock readings are whole milliseconds, so two honest answers can sit this much further apart than their round trips allow.
+const AGREEMENT_SLACK_MS = 10
+
 // How long a measured offset is trusted before the next request re-measures.
 // Host clocks drift slowly, so a few minutes keeps us accurate while making
 // virtually every request a cache hit.
@@ -118,8 +121,8 @@ function queryNtp(host: string): Promise<Offset> {
       }
       // A server that is not synchronised, or is turning us away with a
       // Kiss-o'-Death, answers with zeroed timestamps. Read literally that is
-      // the NTP epoch, which would put the site in 1900 and, because the
-      // fastest reply wins the race below, it would beat the healthy servers.
+      // the NTP epoch, which would put the site in 1900 whenever it is the
+      // only reply that comes back.
       const leap = msg[0] >> 6
       const mode = msg[0] & 0b111
       const stratum = msg[1]
@@ -200,19 +203,40 @@ async function queryHttp(): Promise<Offset> {
   }
 }
 
-/** Best available offset: race the NTP servers, then HTTP, then give up. */
-async function measureOffset(): Promise<Offset | null> {
-  try {
-    return await Promise.any(NTP_SERVERS.map(queryNtp))
-  } catch {
-    // every NTP server failed, UDP is likely blocked, so fall through to HTTP
-  }
+/** Two answers agree when their offsets are no further apart than half of both round trips, plus the stamps' resolution. */
+function agree(a: Offset, b: Offset): boolean {
+  return (
+    Math.abs(a.offsetMs - b.offsetMs) <=
+    (a.rttMs + b.rttMs) / 2 + AGREEMENT_SLACK_MS
+  )
+}
 
+function quickest(answers: Offset[]): Offset {
+  return answers.reduce((a, b) => (b.rttMs < a.rttMs ? b : a))
+}
+
+/**
+ * Best available offset. Every NTP server is asked and each is waited for at
+ * most NTP_TIMEOUT_MS. One answer alone is taken; several must agree, and when
+ * none do, the HTTP clock breaks the tie. With no NTP answer, HTTP alone.
+ */
+async function measureOffset(): Promise<Offset | null> {
+  const ntp = (await Promise.allSettled(NTP_SERVERS.map(queryNtp)))
+    .filter((r) => r.status === "fulfilled")
+    .map((r) => r.value)
+  if (ntp.length === 1) return ntp[0]
+  const agreed = ntp.filter((a) => ntp.some((b) => b !== a && agree(a, b)))
+  if (agreed.length > 0) return quickest(agreed)
+
+  let http: Offset
   try {
-    return await queryHttp()
+    http = await queryHttp()
   } catch {
     return null
   }
+  if (ntp.length === 0) return http
+  const backed = ntp.filter((a) => agree(a, http))
+  return backed.length > 0 ? quickest(backed) : null
 }
 
 /** Whether the host clock was stepped since a measurement: wall and monotonic time no longer moved together. */
