@@ -1,4 +1,12 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest"
 
 type Fetch = (url: string, init?: RequestInit) => Promise<Response>
 
@@ -26,6 +34,15 @@ describe("the page against a server time answer it cannot use", () => {
           ms
         )
       })
+
+  // A clock finer than whole steps of 100ms: its first reading comes 40ms early, so the sync does not take it for a rounded one.
+  function fineClock() {
+    const now = performance.now.bind(performance)
+    const spy = vi
+      .spyOn(performance, "now")
+      .mockImplementationOnce(() => now() - 40)
+    onTestFinished(() => spy.mockRestore())
+  }
 
   async function startSync(...replies: Fetch[]) {
     let call = 0
@@ -101,6 +118,7 @@ describe("the page against a server time answer it cannot use", () => {
   })
 
   it("takes an answer that comes just inside the time limit, with its wide margin", async () => {
+    fineClock()
     const sync = await startSync(after(9_900, 50))
     await vi.advanceTimersByTimeAsync(5 * 9_900)
 
@@ -116,11 +134,13 @@ describe("the page against a server time answer it cannot use", () => {
   })
 
   it("keeps the quickest answer when a slow one comes before or after it", async () => {
+    fineClock()
     const slowFirst = await startSync(after(8000, 9000), after(100, 4950))
     await vi.advanceTimersByTimeAsync(8000 + 4 * 100)
     expect(slowFirst.getDeviceClock()).toEqual({ offsetMs: 5000, errorMs: 50 })
 
     vi.resetModules()
+    fineClock()
     const slowLast = await startSync(
       after(100, 4950),
       after(100, 4950),
@@ -134,6 +154,7 @@ describe("the page against a server time answer it cannot use", () => {
 
   it("leaves a clock alone that a slow answer cannot tell from a right one", async () => {
     // The device is exact; the four seconds the answer took are not its fault.
+    fineClock()
     const sync = await startSync(after(4000, 0))
     await vi.advanceTimersByTimeAsync(5 * 4000)
 
@@ -217,6 +238,7 @@ describe("the page against a server time answer it cannot use", () => {
   })
 
   it("moves the clock once on a resync, not on each quicker answer", async () => {
+    fineClock()
     const sync = await startSync(
       ...Array.from({ length: 5 }, () => after(100, 4950)),
       after(400, 9800),
@@ -240,6 +262,7 @@ describe("the page against a server time answer it cannot use", () => {
   })
 
   it("is not moved by a server whose answers go back in time", async () => {
+    fineClock()
     const sync = await startSync(
       after(100, 4950),
       after(200, -60_000),

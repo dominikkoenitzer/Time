@@ -1,6 +1,19 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest"
 
-import { pickBestSample, sampleOffsetMs, type SyncSample } from "./clock-sync"
+import {
+  pickBestSample,
+  sampleOffsetMs,
+  type DeviceClock,
+  type SyncSample,
+} from "./clock-sync"
 import {
   formatDeviceOffset,
   formatLongDate,
@@ -103,6 +116,15 @@ describe("the sync against /api/time", () => {
       })
     )
 
+  // A clock finer than whole steps of 100ms: its first reading comes 40ms early, so the sync does not take it for a rounded one.
+  function fineClock() {
+    const now = performance.now.bind(performance)
+    const spy = vi
+      .spyOn(performance, "now")
+      .mockImplementationOnce(() => now() - 40)
+    onTestFinished(() => spy.mockRestore())
+  }
+
   async function startSync(...replies: Fetch[]) {
     let call = 0
     vi.stubGlobal("fetch", (url: string, init?: RequestInit) =>
@@ -130,6 +152,7 @@ describe("the sync against /api/time", () => {
   })
 
   it("applies the offset the server reports", async () => {
+    fineClock()
     const sync = await startSync(ahead)
     expect(sync.correctedNowMs()).toBe(Date.now() + 5000)
     expect(sync.getDeviceClock()).toEqual({ offsetMs: 5000, errorMs: 0 })
@@ -145,6 +168,21 @@ describe("the sync against /api/time", () => {
     })
     await vi.advanceTimersByTimeAsync(1000)
     expect(sync.getDeviceClock()).toEqual({ offsetMs: 5000, errorMs: 20 })
+  })
+
+  it("gives an ordinary browser the margin of a first answer that stays the quickest", async () => {
+    // Answers in `ms`, stamped halfway.
+    const answerIn =
+      (ms: number): Fetch =>
+      async () => {
+        await new Promise((done) => setTimeout(done, ms / 2))
+        const now = Date.now() + 5000
+        await new Promise((done) => setTimeout(done, ms / 2))
+        return Response.json({ now })
+      }
+    const sync = await startSync(answerIn(100), answerIn(130))
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(sync.getDeviceClock()).toEqual({ offsetMs: 5000, errorMs: 50 })
   })
 
   it("asks the server past any cache", async () => {
@@ -206,6 +244,7 @@ describe("the sync against /api/time", () => {
   ])(
     "measures with the rest when %s request is lost",
     async (_name, replies) => {
+      fineClock()
       const sync = await startSync(...replies)
       expect(sync.correctedNowMs()).toBe(Date.now() + 5000)
       expect(sync.getDeviceClock()).toEqual({ offsetMs: 5000, errorMs: 0 })
@@ -304,6 +343,7 @@ describe("the sync against /api/time", () => {
     ["a text", "80"],
     ["a negative number", -80],
   ])("ignores a server margin that is %s", async (_name, rttMs) => {
+    fineClock()
     const sync = await startSync(async () =>
       Response.json({ now: Date.now(), rttMs })
     )
@@ -325,6 +365,7 @@ describe("the sync against /api/time", () => {
     const trueNow = () =>
       startTrue + (performance.now() - startMono) * (1 + 50e-6)
     let online = true
+    fineClock()
     const sync = await startSync(async () => {
       if (!online) throw new TypeError("Failed to fetch")
       return Response.json({ now: trueNow() })
@@ -352,6 +393,7 @@ describe("the sync against /api/time", () => {
     ["a hung request", hung],
     ["a reply whose body stalls", stalled],
   ])("gives up on %s, so a later sync can still run", async (_name, slow) => {
+    fineClock()
     const sync = await startSync(slow, ahead)
     await vi.advanceTimersByTimeAsync(60_000)
     expect(sync.getDeviceClock()).toEqual({ offsetMs: 5000, errorMs: 0 })
@@ -383,6 +425,15 @@ describe("the sync in the browser", () => {
     onVisibilityChange()
     visibility = "visible"
     onVisibilityChange()
+  }
+
+  // A clock finer than whole steps of 100ms: its first reading comes 40ms early, so the sync does not take it for a rounded one.
+  function fineClock() {
+    const now = performance.now.bind(performance)
+    const spy = vi
+      .spyOn(performance, "now")
+      .mockImplementationOnce(() => now() - 40)
+    onTestFinished(() => spy.mockRestore())
   }
 
   async function startSync() {
@@ -451,6 +502,7 @@ describe("the sync in the browser", () => {
     const driftedNow = () =>
       startTrue + (performance.now() - startMono) * (1 + 50e-6)
     vi.stubGlobal("fetch", async () => Response.json({ now: driftedNow() }))
+    fineClock()
     const sync = await startSync()
     expect(sync.getDeviceClock()?.errorMs).toBe(0)
 
@@ -602,6 +654,59 @@ describe("the sync in the browser", () => {
         vi.restoreAllMocks()
       }
     })
+  })
+
+  // A fixed row in place of Math.random, so the rounding up or down is the same on every run.
+  const fixedRow = () => {
+    const row = [
+      0.31, 0.86, 0.12, 0.67, 0.45, 0.93, 0.08, 0.54, 0.72, 0.19, 0.6,
+    ]
+    let i = 0
+    return () => row[i++ % row.length]
+  }
+
+  describe.each([
+    ["down", () => () => 0],
+    ["up or down", fixedRow],
+  ])("on clocks rounded %s to 100ms", (_name, makeUp) => {
+    it.each([0, 13, 29, 46, 58, 71, 84, 92])(
+      "keeps an exact device inside its margin when the wall clock starts %ims into a step",
+      async (startMs) => {
+        vi.setSystemTime(Date.UTC(2026, 11, 18, 12) + startMs)
+        const wall = Date.now.bind(Date)
+        const mono = performance.now.bind(performance)
+        const up = makeUp()
+        // The monotonic clock steps at its own moments, not with the wall clock.
+        const round = (ms: number) =>
+          (Math.floor(ms / 100) + (up() < 0.5 ? 0 : 1)) * 100
+        vi.spyOn(Date, "now").mockImplementation(() => round(wall()))
+        vi.spyOn(performance, "now").mockImplementation(() =>
+          round(mono() + 63)
+        )
+        vi.stubGlobal("fetch", async () => {
+          await new Promise((done) => setTimeout(done, 4))
+          // The device is exact, so the server's time is its unrounded wall clock.
+          const now = wall()
+          await new Promise((done) => setTimeout(done, 4))
+          return Response.json({ now })
+        })
+        try {
+          const shown: (DeviceClock | null)[] = []
+          const sync = await import("./clock-sync")
+          sync.subscribeDeviceClock(() => shown.push(sync.getDeviceClock()))
+          sync.ensureClockSync()
+          await vi.advanceTimersByTimeAsync(1000)
+
+          expect(sync.getDeviceClock()).not.toBeNull()
+          for (const clock of [...shown, sync.getDeviceClock()]) {
+            if (!clock) continue
+            expect(Math.abs(clock.offsetMs)).toBeLessThanOrEqual(clock.errorMs)
+          }
+        } finally {
+          vi.restoreAllMocks()
+        }
+      }
+    )
   })
 
   it("takes up a device clock turned back at once, before the server answers", async () => {

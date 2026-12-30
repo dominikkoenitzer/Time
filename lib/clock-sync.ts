@@ -83,10 +83,10 @@ let offsetChecked = false
  * What the last good measurement found about the device's own clock, for the
  * caption that shows it: the offset (server minus device) and the most it can
  * be wrong by, half the winning round trip plus half the server's own to its
- * time source, plus what the device may have drifted since once a resync has
- * failed or the page is shown again with an old answer. Null until one has
- * succeeded, and null while the server answers with a clock it could not
- * check.
+ * time source, plus two steps on clocks the browser rounds, plus what the
+ * device may have drifted since once a resync has failed or the page is shown
+ * again with an old answer. Null until one has succeeded, and null while the
+ * server answers with a clock it could not check.
  */
 export interface DeviceClock {
   offsetMs: number
@@ -135,8 +135,18 @@ function pickSample(samples: readonly Sample[]): Sample {
   return pickBestSample(checked.length > 0 ? checked : samples)
 }
 
+// Whether the clocks were taken for rounded ones when the page last settled.
+let settledCoarse = true
+
+/** The most a sample can be off by: rounded clocks add up to two of their steps to it. */
+function doubtMs(sample: Sample): number {
+  return sample.errorMs + (coarse ? 2 * COARSE_STEP_MS : 0)
+}
+
 /** Move the page to what a sample says. */
-function settle(best: Sample) {
+function settle(sample: Sample) {
+  settledCoarse = coarse
+  const best = { ...sample, errorMs: doubtMs(sample) }
   offsetKnown = true
   // A clock nobody checked never replaces a checked offset that still holds.
   if (best.checked || !offsetChecked) {
@@ -321,7 +331,7 @@ async function measure() {
         if (
           abort.signal.aborted &&
           samples.length > 0 &&
-          pickSample(samples).errorMs < DOUBT_LIMIT_MS
+          doubtMs(pickSample(samples)) < DOUBT_LIMIT_MS
         ) {
           break
         }
@@ -333,7 +343,7 @@ async function measure() {
 
     if (samples.length === 0) throw new Error("/api/time never answered")
     const best = pickSample(samples)
-    if (best !== settled) settle(best)
+    if (best !== settled || settledCoarse !== coarse) settle(best)
     lastSync = { ok: true, measuredAt: Date.now() }
   } catch {
     lastSync = { ok: false, measuredAt: Date.now() }
