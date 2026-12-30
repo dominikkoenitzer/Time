@@ -97,8 +97,9 @@
      Below this the content genuinely does not fit, and clipping it with no way
      to scroll would lose it for good (WCAG 1.4.10 is tested at 320x256 CSS px,
      which is also where a 400% zoom lands). Media queries resolve in CSS px, so
-     zooming in far enough quietly hands scrolling back. */
-  @media (min-width: 320px) and (min-height: 400px) {
+     zooming in far enough quietly hands scrolling back. The height is in em, so
+     it rises with the browser text size, as the content does. */
+  @media (min-width: 320px) and (min-height: 25em) {
     html,
     body {
       overflow: hidden;
