@@ -236,6 +236,7 @@ describe("the page against a server time answer it cannot use", () => {
     await vi.advanceTimersByTimeAsync(1000)
     expect(sync.correctedNowMs()).toBe(Date.now() + 10_000)
     expect(told).toHaveBeenCalledTimes(1)
+    expect(sync.getDeviceClock()).toEqual({ offsetMs: 10_000, errorMs: 50 })
   })
 
   it("is not moved by a server whose answers go back in time", async () => {
