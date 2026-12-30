@@ -398,6 +398,30 @@ describe("the sync against /api/time", () => {
     await vi.advanceTimersByTimeAsync(60_000)
     expect(sync.getDeviceClock()).toEqual({ offsetMs: 5000, errorMs: 0 })
   })
+  // Every reading here lies on a whole step of 100ms, so the clocks count as rounded.
+  it("keeps the two steps of rounded clocks while the margin ages", async () => {
+    let online = true
+    const sync = await startSync((url, init) =>
+      online ? ahead(url, init) : lost(url, init)
+    )
+    expect(sync.getDeviceClock()).toEqual({ offsetMs: 5000, errorMs: 200 })
+
+    online = false
+    await vi.advanceTimersByTimeAsync(3_600_000)
+    expect(sync.getDeviceClock()?.errorMs).toBeGreaterThan(200 + 170)
+  })
+
+  it("asks on after a hung request when rounded clocks leave the answer in doubt", async () => {
+    let asked = 0
+    // 400ms off at most as it reads, 600ms with the two steps.
+    await startSync(async (url, init) => {
+      if (++asked > 1) return hung(url, init)
+      await new Promise((done) => setTimeout(done, 800))
+      return ahead(url, init)
+    })
+    await vi.advanceTimersByTimeAsync(11_000)
+    expect(asked).toBe(3)
+  })
 })
 
 describe("pad", () => {
