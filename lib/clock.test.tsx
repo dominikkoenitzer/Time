@@ -70,6 +70,18 @@ describe("the clock face", () => {
     expect(html).toContain('dateTime="2026-08-17T21:34:56.000Z"')
   })
 
+  it("writes an hour before ten with two digits", () => {
+    corrected.setTime(Date.parse("2026-08-17T05:04:03.000Z"))
+    try {
+      const html = renderToStaticMarkup(<Clock />)
+      const pairs = [...html.matchAll(/data-pair="\d"[^>]*>([^<]*)</g)]
+
+      expect(pairs.map((pair) => pair[1])).toEqual(["07", "04", "03"])
+    } finally {
+      corrected.setTime(Date.parse("2026-08-17T21:34:56.000Z"))
+    }
+  })
+
   it("captions it with the date, week, zone and offset of that moment", () => {
     const html = renderToStaticMarkup(<Clock />)
 

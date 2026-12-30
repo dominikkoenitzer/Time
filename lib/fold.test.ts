@@ -102,3 +102,43 @@ describe("the page that cannot scroll", () => {
     expect(clips(320, 399, 16)).toBe(false)
   })
 })
+
+/** The stopped clock's font size in CSS px, from its class: a Tailwind step, or a min() that fits it to the room. */
+function stoppedClockSize(classes: string, width: number, rem: number): number {
+  const step = /(?:^| )text-([5-9])xl(?: |$)/.exec(classes)?.[1]
+  const steps: Record<string, number> = { 5: 3, 6: 3.75, 7: 4.5, 8: 6, 9: 8 }
+  if (step) return steps[step] * rem
+  const fitted =
+    /text-\[min\(([\d.]+)rem,calc\(\(100vw_-_([\d.]+)rem\)\/([\d.]+)\)\)\]/.exec(
+      classes
+    )
+  expect(fitted, classes).not.toBeNull()
+  const [cap, side, cells] = fitted!.slice(1).map(Number)
+  return Math.min(cap * rem, (width - side * rem) / cells)
+}
+
+describe.each(["not-found", "error"])(
+  "the stopped clock on the %s page",
+  (page) => {
+    const source = readFileSync(
+      new URL(`../app/${page}.tsx`, import.meta.url),
+      "utf8"
+    )
+    const classes =
+      /aria-hidden="true"\s+className="([^"]+)"/.exec(source)?.[1] ?? ""
+
+    it.each(TEXT)(
+      "fits the window from 320 px up at a text size of %d px",
+      (text) => {
+        for (const width of [320, 360, 390, 640, 800, 1024, 1440]) {
+          // Eight monospaced cells of 0.6em less 0.03em tracking, inside px-8 md:px-16 on main.
+          const room = width - 2 * (width >= 48 * text ? 4 : 2) * text
+          expect(
+            8 * 0.57 * stoppedClockSize(classes, width, text),
+            `${width} px at ${text} px`
+          ).toBeLessThanOrEqual(room)
+        }
+      }
+    )
+  }
+)

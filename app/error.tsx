@@ -9,7 +9,7 @@ export default function ErrorPage({ reset }: { reset: () => void }) {
           aloud nor held to the text contrast rules. */}
       <p
         aria-hidden="true"
-        className="font-mono text-7xl leading-none font-medium tracking-[-0.03em] text-muted-foreground/30 before:content-['--:--:--']"
+        className="font-mono text-[min(4.5rem,calc((100vw_-_4rem)/4.6))] leading-none font-medium tracking-[-0.03em] text-muted-foreground/30 before:content-['--:--:--']"
       />
       <div className="flex flex-col items-center gap-2">
         <h1 className="text-2xl font-semibold tracking-tight">

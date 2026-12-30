@@ -216,6 +216,29 @@ describe("the page against a server time answer it cannot use", () => {
     expect(sync.correctedNowMs()).toBe(Date.now() + 5000)
   })
 
+  it("moves the clock once on a resync, not on each quicker answer", async () => {
+    const sync = await startSync(
+      ...Array.from({ length: 5 }, () => after(100, 4950)),
+      after(400, 9800),
+      after(300, 9850),
+      after(200, 9900),
+      after(100, 9950)
+    )
+    await vi.advanceTimersByTimeAsync(5 * 100)
+    const told = vi.fn()
+    sync.subscribeDeviceClock(told)
+
+    // The resync starts at 305 s and its first answer comes 400ms later.
+    await vi.advanceTimersByTimeAsync(305_401 - 500)
+    expect(sync.correctedNowMs()).toBe(Date.now() + 5000)
+    expect(told).not.toHaveBeenCalled()
+
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(sync.correctedNowMs()).toBe(Date.now() + 10_000)
+    expect(told).toHaveBeenCalledTimes(1)
+    expect(sync.getDeviceClock()).toEqual({ offsetMs: 10_000, errorMs: 50 })
+  })
+
   it("is not moved by a server whose answers go back in time", async () => {
     const sync = await startSync(
       after(100, 4950),
