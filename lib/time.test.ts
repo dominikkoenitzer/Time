@@ -228,6 +228,20 @@ describe("the sync against /api/time", () => {
     expect(sync.getSyncState()).toBe("unchecked")
   })
 
+  it.each([
+    ["checked", ahead],
+    ["unchecked", unchecked],
+  ] as const)(
+    "still says %s after a resync where every request is lost",
+    async (said, answer) => {
+      const sync = await startSync(answer, answer, answer, answer, answer, lost)
+      expect(sync.getSyncState()).toBe(said)
+      await vi.advanceTimersByTimeAsync(6 * 60_000)
+      expect(sync.getSyncState()).toBe(said)
+      expect(sync.correctedNowMs()).toBe(Date.now() + 5000)
+    }
+  )
+
   it("takes a checked reply over a quicker unchecked one", async () => {
     const sync = await startSync(unchecked, async () => {
       await new Promise((done) => setTimeout(done, 100))
@@ -526,6 +540,18 @@ describe("the sync in the browser", () => {
       expect(sync.getDeviceClock()).toBeNull()
     }
   )
+
+  it("measures a second large step at once, though the first was measured just before", async () => {
+    const sync = await startFineSync()
+    vi.setSystemTime(Date.now() + 60_000)
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(requests).toBe(10)
+
+    vi.setSystemTime(Date.now() + 60_000)
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(requests).toBe(15)
+    expect(Math.abs(sync.correctedNowMs() - trueNow())).toBeLessThan(1)
+  })
 
   it("does not ask for every step of a clock that is set again and again", async () => {
     const sync = await startFineSync()
