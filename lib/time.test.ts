@@ -304,6 +304,36 @@ describe("the sync against /api/time", () => {
     expect(sync.getDeviceClock()).toBeNull()
   })
 
+  it("widens the margin with the age of the answer while it cannot sync", async () => {
+    // The device's clocks run 50 millionths slow against true time.
+    const startTrue = Date.now()
+    const startMono = performance.now()
+    const trueNow = () =>
+      startTrue + (performance.now() - startMono) * (1 + 50e-6)
+    let online = true
+    const sync = await startSync(async () => {
+      if (!online) throw new TypeError("Failed to fetch")
+      return Response.json({ now: trueNow() })
+    })
+    expect(sync.getDeviceClock()?.errorMs).toBe(0)
+
+    online = false
+    for (const hours of [1, 8]) {
+      await vi.advanceTimersByTimeAsync(
+        hours * 3_600_000 - (performance.now() - startMono)
+      )
+      const errorMs = Math.abs(trueNow() - sync.correctedNowMs())
+      expect(errorMs).toBeGreaterThan(hours * 170)
+      expect(sync.getDeviceClock()?.errorMs).toBeGreaterThanOrEqual(errorMs)
+    }
+
+    // Back online, the next answer brings the margin back down.
+    online = true
+    await vi.advanceTimersByTimeAsync(35_000)
+    expect(sync.getDeviceClock()?.errorMs).toBe(0)
+    expect(Math.abs(trueNow() - sync.correctedNowMs())).toBeLessThan(1)
+  })
+
   it.each([
     ["a hung request", hung],
     ["a reply whose body stalls", stalled],
@@ -398,6 +428,34 @@ describe("the sync in the browser", () => {
     await vi.advanceTimersByTimeAsync(60_000)
 
     expect(requests).toBe(5)
+  })
+
+  it("widens the margin of an old answer when the page is shown again", async () => {
+    // The device's clocks run 50 millionths slow against true time.
+    const startTrue = trueNow()
+    const startMono = performance.now()
+    const driftedNow = () =>
+      startTrue + (performance.now() - startMono) * (1 + 50e-6)
+    vi.stubGlobal("fetch", async () => Response.json({ now: driftedNow() }))
+    const sync = await startSync()
+    expect(sync.getDeviceClock()?.errorMs).toBe(0)
+
+    visibility = "hidden"
+    onVisibilityChange()
+    await vi.advanceTimersByTimeAsync(8 * 3_600_000)
+    // Shown again on a network that holds every request open.
+    vi.stubGlobal(
+      "fetch",
+      (_url: string, init?: RequestInit) =>
+        new Promise((_resolve, reject) =>
+          init?.signal?.addEventListener("abort", () => reject(new Error()))
+        )
+    )
+    visibility = "visible"
+    onVisibilityChange()
+    const errorMs = Math.abs(driftedNow() - sync.correctedNowMs())
+    expect(errorMs).toBeGreaterThan(1400)
+    expect(sync.getDeviceClock()?.errorMs).toBeGreaterThanOrEqual(errorMs)
   })
 
   it("measures once after the device clock is stepped", async () => {
@@ -1149,6 +1207,61 @@ describe("getServerTime after a failed lookup", () => {
     expect(fetch).toHaveBeenCalledTimes(2)
   })
 
+  it("keeps the last measurement when a later lookup fails, with a margin grown by its age", async () => {
+    const fetch = vi.fn().mockImplementation(answer)
+    vi.stubGlobal("fetch", fetch)
+    const { getServerTime } = await import("./server-time")
+
+    expect((await getServerTime()).offsetMs).toBe(1500)
+    later(5 * 60_000)
+    fetch.mockRejectedValue(new Error("offline"))
+    const time = await getServerTime()
+    expect(time.source).toBe("http:cloudflare")
+    expect(time.now).toBe(Date.now() + 1500)
+    // Half the round trip is the margin; a host clock drifting 50 millionths moves 15ms in five minutes.
+    expect(time.rttMs / 2).toBeGreaterThanOrEqual(15)
+
+    // Still down half a minute on: asked again, kept again, the margin grown again.
+    later(30_000)
+    const again = await getServerTime()
+    expect(fetch).toHaveBeenCalledTimes(4)
+    expect(again.now).toBe(Date.now() + 1500)
+    expect(again.rttMs / 2).toBeGreaterThanOrEqual(16.5)
+  })
+
+  it("asks again half a minute after a failed lookup, not five minutes", async () => {
+    const fetch = vi.fn().mockImplementation(answer)
+    vi.stubGlobal("fetch", fetch)
+    const { getServerTime } = await import("./server-time")
+
+    await getServerTime()
+    later(5 * 60_000)
+    fetch.mockRejectedValueOnce(new Error("offline"))
+    await getServerTime()
+    expect(fetch).toHaveBeenCalledTimes(3)
+    later(29_000)
+    await getServerTime()
+    expect(fetch).toHaveBeenCalledTimes(3)
+    later(1_000)
+    const time = await getServerTime()
+    expect(fetch).toHaveBeenCalledTimes(5)
+    expect(time.rttMs).toBe(0)
+  })
+
+  it("drops the last measurement when the host clock was stepped since", async () => {
+    const fetch = vi.fn().mockImplementation(answer)
+    vi.stubGlobal("fetch", fetch)
+    const { getServerTime } = await import("./server-time")
+
+    await getServerTime()
+    later(60_000)
+    vi.setSystemTime(Date.now() + 1500)
+    fetch.mockRejectedValue(new Error("offline"))
+    const time = await getServerTime()
+    expect(time.source).toBe("uncorrected")
+    expect(time.now).toBe(Date.now())
+  })
+
   it("still trusts a real measurement for five minutes", async () => {
     const fetch = vi.fn().mockImplementation(answer)
     vi.stubGlobal("fetch", fetch)
@@ -1269,6 +1382,150 @@ describe("getServerTime from an NTP reply", () => {
     void getServerTime().then((time) => (source = time.source))
     await vi.advanceTimersByTimeAsync(800)
     expect(source).toBe("http:cloudflare")
+  })
+})
+
+describe("getServerTime when the NTP servers disagree", () => {
+  // Per server: how far its clock is ahead of the host, and its round trip; no entry means no reply.
+  let servers: Record<string, { aheadMs: number; rttMs: number }> = {}
+  let httpAheadMs: number | null = 1500
+
+  /** An NTP reply stamped in and out at `ms`. */
+  const ntpReply = (ms: number) => {
+    const msg = Buffer.alloc(48)
+    msg[0] = 0x24
+    msg[1] = 1
+    for (const at of [32, 40]) {
+      msg.writeUInt32BE(Math.floor(ms / 1000) + 2_208_988_800, at)
+      msg.writeUInt32BE(((ms % 1000) / 1000) * 2 ** 32, at + 4)
+    }
+    return msg
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers({
+      toFake: ["Date", "performance", "setTimeout", "clearTimeout"],
+    })
+    vi.advanceTimersByTime(60 * 60_000)
+    vi.setSystemTime(Date.UTC(2026, 0, 1))
+    vi.resetModules()
+    httpAheadMs = 1500
+    vi.stubGlobal("fetch", async () => {
+      if (httpAheadMs === null) throw new TypeError("offline")
+      return new Response(`ts=${(Date.now() + httpAheadMs) / 1000}\n`)
+    })
+    vi.doMock("node:dgram", () => ({
+      default: {
+        createSocket: () => {
+          let onMessage: (msg: Buffer) => void = () => {}
+          return {
+            once: (event: string, listener: (msg: Buffer) => void) => {
+              if (event === "message") onMessage = listener
+            },
+            close: () => {},
+            send: (...args: unknown[]) => {
+              ;(args[3] as (err: Error | null) => void)(null)
+              const server = servers[args[2] as string]
+              if (!server) return
+              // Stamped halfway through the round trip.
+              setTimeout(() => {
+                const reply = ntpReply(Date.now() + server.aheadMs)
+                setTimeout(() => onMessage(reply), server.rttMs / 2)
+              }, server.rttMs / 2)
+            },
+          }
+        },
+      },
+    }))
+  })
+
+  afterEach(() => {
+    vi.doUnmock("node:dgram")
+    vi.unstubAllGlobals()
+    vi.useRealTimers()
+  })
+
+  async function lookUp() {
+    const { getServerTime } = await import("./server-time")
+    const time = getServerTime()
+    await vi.advanceTimersByTimeAsync(1000)
+    return time
+  }
+
+  it("does not believe the first server alone when the other two agree", async () => {
+    servers = {
+      "time.cloudflare.com": { aheadMs: 90_000, rttMs: 10 },
+      "time.google.com": { aheadMs: 1500, rttMs: 40 },
+      "pool.ntp.org": { aheadMs: 1500, rttMs: 60 },
+    }
+    const time = await lookUp()
+    expect(time.offsetMs).toBe(1500)
+    expect(time.source).toBe("ntp:time.google.com")
+  })
+
+  it("asks HTTP when two servers disagree, and keeps the one it agrees with", async () => {
+    servers = {
+      "time.cloudflare.com": { aheadMs: 90_000, rttMs: 10 },
+      "time.google.com": { aheadMs: 1500, rttMs: 40 },
+    }
+    const time = await lookUp()
+    expect(time.offsetMs).toBe(1500)
+    expect(time.source).toBe("ntp:time.google.com")
+  })
+
+  it("calls the time unchecked when two servers disagree and nothing breaks the tie", async () => {
+    servers = {
+      "time.cloudflare.com": { aheadMs: 90_000, rttMs: 10 },
+      "time.google.com": { aheadMs: 1500, rttMs: 40 },
+    }
+    httpAheadMs = null
+    const time = await lookUp()
+    expect(time.source).toBe("uncorrected")
+    expect(time.offsetMs).toBe(0)
+  })
+
+  it("does not let a quick server through on the doubt of a slow one", async () => {
+    // Cloudflare agrees only with Google's wide margin; Google agrees with both.
+    servers = {
+      "time.cloudflare.com": { aheadMs: 1640, rttMs: 10 },
+      "time.google.com": { aheadMs: 1500, rttMs: 300 },
+      "pool.ntp.org": { aheadMs: 1500, rttMs: 20 },
+    }
+    const time = await lookUp()
+    expect(time.offsetMs).toBe(1500)
+    expect(time.source).toBe("ntp:time.google.com")
+  })
+
+  it("takes the quickest of servers that agree", async () => {
+    servers = {
+      "time.cloudflare.com": { aheadMs: 1502, rttMs: 30 },
+      "time.google.com": { aheadMs: 1500, rttMs: 20 },
+      "pool.ntp.org": { aheadMs: 1504, rttMs: 50 },
+    }
+    const time = await lookUp()
+    expect(time.offsetMs).toBe(1500)
+    expect(time.rttMs).toBe(20)
+  })
+
+  it("does not wait for a silent server once two others lie close together", async () => {
+    servers = {
+      "time.cloudflare.com": { aheadMs: 1500, rttMs: 30 },
+      "time.google.com": { aheadMs: 1504, rttMs: 40 },
+    }
+    const { getServerTime } = await import("./server-time")
+    let time: Awaited<ReturnType<typeof getServerTime>> | null = null
+    void getServerTime().then((answer) => (time = answer))
+    await vi.advanceTimersByTimeAsync(50)
+    expect(time).toMatchObject({ offsetMs: 1500, rttMs: 30 })
+  })
+
+  it("still uses a single server that answers, within the 800ms wait", async () => {
+    servers = { "pool.ntp.org": { aheadMs: 1500, rttMs: 30 } }
+    const { getServerTime } = await import("./server-time")
+    let time: Awaited<ReturnType<typeof getServerTime>> | null = null
+    void getServerTime().then((answer) => (time = answer))
+    await vi.advanceTimersByTimeAsync(800)
+    expect(time).toMatchObject({ offsetMs: 1500, source: "ntp:pool.ntp.org" })
   })
 })
 

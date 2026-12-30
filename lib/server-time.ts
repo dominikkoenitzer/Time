@@ -13,7 +13,8 @@ import dgram from "node:dgram"
  *
  * NTP is queried over UDP (sub-10ms accuracy). If UDP egress is blocked, we
  * fall back to Cloudflare's HTTP time beacon (tens-of-ms accuracy), and if
- * everything is unreachable we degrade to the raw host clock.
+ * everything is unreachable we keep the last measurement while the host clock
+ * has not been stepped, or else degrade to the raw host clock.
  */
 
 const NTP_SERVERS = ["time.cloudflare.com", "time.google.com", "pool.ntp.org"]
@@ -21,16 +22,22 @@ const NTP_PORT = 123
 const NTP_TIMEOUT_MS = 800
 const HTTP_TIMEOUT_MS = 1200
 
+// Clock readings are whole milliseconds, so two honest answers can sit this much further apart than their round trips allow.
+const AGREEMENT_SLACK_MS = 10
+
 // How long a measured offset is trusted before the next request re-measures.
 // Host clocks drift slowly, so a few minutes keeps us accurate while making
 // virtually every request a cache hit.
 const REFRESH_AFTER_MS = 5 * 60_000
 
-// After a failed lookup the host clock is served this long before the next try.
+// After a failed lookup the last measurement, or else the host clock, is served this long before the next try.
 const RETRY_AFTER_FAILURE_MS = 30_000
 
 // Wall and monotonic time apart by more than this since a measurement means the host clock was stepped; ntpd steps from 128ms.
 const STEP_TOLERANCE_MS = 100
+
+// The most a host clock is taken to drift, 50 millionths, while a measurement is kept after a failed lookup.
+const MAX_DRIFT = 50e-6
 
 // Seconds between the NTP epoch (1900-01-01) and the Unix epoch (1970-01-01).
 const NTP_UNIX_EPOCH_DIFF = 2_208_988_800
@@ -40,7 +47,7 @@ export interface ServerTime {
   now: number
   /** How far the host clock is from true time (negative = host is ahead). */
   offsetMs: number
-  /** Round-trip to the time source for the winning measurement. */
+  /** Round-trip to the time source for the winning measurement, widened by the host's possible drift once a later lookup failed. */
   rttMs: number
   /** Where the offset came from: `ntp:<host>`, `http:cloudflare`, or `uncorrected`. */
   source: string
@@ -52,6 +59,8 @@ interface Offset {
   at: number
   mono: number
   source: string
+  /** When a lookup last failed while this earlier measurement was kept. */
+  failedAt?: number
 }
 
 let cached: Offset | null = null
@@ -112,8 +121,8 @@ function queryNtp(host: string): Promise<Offset> {
       }
       // A server that is not synchronised, or is turning us away with a
       // Kiss-o'-Death, answers with zeroed timestamps. Read literally that is
-      // the NTP epoch, which would put the site in 1900 and, because the
-      // fastest reply wins the race below, it would beat the healthy servers.
+      // the NTP epoch, which would put the site in 1900 whenever it is the
+      // only reply that comes back.
       const leap = msg[0] >> 6
       const mode = msg[0] & 0b111
       const stratum = msg[1]
@@ -194,44 +203,97 @@ async function queryHttp(): Promise<Offset> {
   }
 }
 
-/** Best available offset: race the NTP servers, then HTTP, then give up. */
-async function measureOffset(): Promise<Offset | null> {
-  try {
-    return await Promise.any(NTP_SERVERS.map(queryNtp))
-  } catch {
-    // every NTP server failed, UDP is likely blocked, so fall through to HTTP
-  }
+/** Two answers agree when their offsets are no further apart than half of both round trips, plus the stamps' resolution. */
+function agree(a: Offset, b: Offset): boolean {
+  return (
+    Math.abs(a.offsetMs - b.offsetMs) <=
+    (a.rttMs + b.rttMs) / 2 + AGREEMENT_SLACK_MS
+  )
+}
 
+function quickest(answers: Offset[]): Offset {
+  return answers.reduce((a, b) => (b.rttMs < a.rttMs ? b : a))
+}
+
+/**
+ * The NTP answers, each waited for at most NTP_TIMEOUT_MS. Two that lie within
+ * the stamps' resolution of each other settle it, so one silent server does not
+ * hold up the page; two that agree only by their wide margins do not.
+ */
+function askNtpServers(): Promise<Offset[]> {
+  return new Promise((resolve) => {
+    const answers: Offset[] = []
+    const asked = NTP_SERVERS.map(async (host) => {
+      const answer = await queryNtp(host).catch(() => null)
+      if (!answer) return
+      const settled = answers.some(
+        (other) =>
+          Math.abs(other.offsetMs - answer.offsetMs) <= AGREEMENT_SLACK_MS
+      )
+      answers.push(answer)
+      if (settled) resolve([...answers])
+    })
+    void Promise.all(asked).then(() => resolve(answers))
+  })
+}
+
+/**
+ * Best available offset from the NTP servers that answer. One answer alone is
+ * taken; of several, those that agree with the most others count, and when none
+ * agree, the HTTP clock breaks the tie. With no NTP answer, HTTP alone.
+ */
+async function measureOffset(): Promise<Offset | null> {
+  const ntp = await askNtpServers()
+  if (ntp.length === 1) return ntp[0]
+  // Only the answers that agree with the most others count, so a quick one cannot pass on a slow one's wide margin alone.
+  const votes = ntp.map((a) => ntp.filter((b) => b !== a && agree(a, b)).length)
+  const most = Math.max(0, ...votes)
+  const agreed = ntp.filter((_, i) => most > 0 && votes[i] === most)
+  if (agreed.length > 0) return quickest(agreed)
+
+  let http: Offset
   try {
-    return await queryHttp()
+    http = await queryHttp()
   } catch {
     return null
   }
+  if (ntp.length === 0) return http
+  const backed = ntp.filter((a) => agree(a, http))
+  return backed.length > 0 ? quickest(backed) : null
+}
+
+/** Whether the host clock was stepped since a measurement: wall and monotonic time no longer moved together. */
+function steppedSince(offset: Offset): boolean {
+  const age = Date.now() - offset.at
+  return Math.abs(age - (performance.now() - offset.mono)) > STEP_TOLERANCE_MS
 }
 
 async function getOffset(): Promise<Offset> {
-  const trustedFor =
-    cached?.source === "uncorrected" ? RETRY_AFTER_FAILURE_MS : REFRESH_AFTER_MS
   if (cached) {
-    const age = Date.now() - cached.at
-    const stepped =
-      Math.abs(age - (performance.now() - cached.mono)) > STEP_TOLERANCE_MS
-    if (age < trustedFor && !stepped) return cached
+    const failed = cached.source === "uncorrected" || cached.failedAt != null
+    const trustedFor = failed ? RETRY_AFTER_FAILURE_MS : REFRESH_AFTER_MS
+    const age = Date.now() - (cached.failedAt ?? cached.at)
+    if (age < trustedFor && !steppedSince(cached)) return cached
   }
 
   // Coalesce concurrent refreshes into a single measurement.
   if (!inFlight) {
+    const last = cached
     inFlight = measureOffset()
-      .then(
-        (result) =>
-          result ?? {
-            offsetMs: 0,
-            rttMs: 0,
-            at: Date.now(),
-            mono: performance.now(),
-            source: "uncorrected",
-          }
-      )
+      .then((result) => {
+        if (result) return result
+        // A failed lookup keeps a real measurement for as long as the host clock has not been stepped.
+        if (last && last.source !== "uncorrected" && !steppedSince(last)) {
+          return { ...last, failedAt: Date.now() }
+        }
+        return {
+          offsetMs: 0,
+          rttMs: 0,
+          at: Date.now(),
+          mono: performance.now(),
+          source: "uncorrected",
+        }
+      })
       .finally(() => {
         inFlight = null
       })
@@ -244,10 +306,15 @@ async function getOffset(): Promise<Offset> {
 /** Current true time and the diagnostics behind it. */
 export async function getServerTime(): Promise<ServerTime> {
   const offset = await getOffset()
+  // Half the round trip is the margin, so it grows by twice the drift since the measurement.
+  const driftMs =
+    offset.failedAt == null
+      ? 0
+      : 2 * MAX_DRIFT * (performance.now() - offset.mono)
   return {
     now: Date.now() + offset.offsetMs,
     offsetMs: offset.offsetMs,
-    rttMs: offset.rttMs,
+    rttMs: offset.rttMs + driftMs,
     source: offset.source,
   }
 }
