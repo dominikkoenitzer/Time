@@ -240,7 +240,8 @@ function askNtpServers(): Promise<Offset[]> {
 /**
  * Best available offset from the NTP servers that answer. One answer alone is
  * taken; of several, those that agree with the most others count, and when none
- * agree, the HTTP clock breaks the tie. With no NTP answer, HTTP alone.
+ * agree, the HTTP clock breaks the tie, and stands itself when it agrees with
+ * more than one of them. With no NTP answer, HTTP alone.
  */
 async function measureOffset(): Promise<Offset | null> {
   const ntp = await askNtpServers()
@@ -259,7 +260,9 @@ async function measureOffset(): Promise<Offset | null> {
   }
   if (ntp.length === 0) return http
   const backed = ntp.filter((a) => agree(a, http))
-  return backed.length > 0 ? quickest(backed) : null
+  // HTTP agreeing with more than one of the answers that disagree does not say which is right, so its own answer stands.
+  if (backed.length > 1) return http
+  return backed.length === 1 ? backed[0] : null
 }
 
 /** Whether the host clock was stepped since a measurement: wall and monotonic time no longer moved together. */

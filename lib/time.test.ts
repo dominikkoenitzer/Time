@@ -1770,6 +1770,23 @@ describe("getServerTime when the NTP servers disagree", () => {
     expect(time.offsetMs).toBe(0)
   })
 
+  it("serves the HTTP clock when it agrees with both of two servers that disagree", async () => {
+    // Cloudflare and Google are 60ms apart, more than their margins allow; HTTP's 100ms round trip takes in both.
+    servers = {
+      "time.cloudflare.com": { aheadMs: 1560, rttMs: 10 },
+      "time.google.com": { aheadMs: 1500, rttMs: 40 },
+    }
+    vi.stubGlobal("fetch", async () => {
+      await new Promise((done) => setTimeout(done, 50))
+      const stamp = Date.now() + 1500
+      await new Promise((done) => setTimeout(done, 50))
+      return new Response(`ts=${stamp / 1000}\n`)
+    })
+    const time = await lookUp()
+    expect(time.source).toBe("http:cloudflare")
+    expect(Math.abs(time.offsetMs - 1500)).toBeLessThanOrEqual(time.rttMs / 2)
+  })
+
   it("does not let a quick server through on the doubt of a slow one", async () => {
     // Cloudflare agrees only with Google's wide margin; Google agrees with both.
     servers = {
