@@ -754,6 +754,31 @@ describe("the sync in the browser", () => {
     expect(told).toHaveBeenCalled()
   })
 
+  it("takes up a device clock turned back at the next read of the time, not the next look", async () => {
+    const sync = await startSync()
+    vi.stubGlobal("fetch", () => new Promise(() => {}))
+    const told = vi.fn()
+    sync.subscribeDeviceClock(told)
+    vi.setSystemTime(Date.now() - 3_600_000)
+    await vi.advanceTimersByTimeAsync(1000)
+
+    expect(Math.abs(sync.correctedNowMs() - trueNow())).toBeLessThan(1)
+    expect(sync.getDeviceClock()?.offsetMs).toBeCloseTo(3_602_000, 0)
+    await Promise.resolve()
+    expect(told).toHaveBeenCalled()
+  })
+
+  it("stops calling the device exact at the next read after its clock is set forward", async () => {
+    const sync = await startSync()
+    vi.stubGlobal("fetch", () => new Promise(() => {}))
+    vi.setSystemTime(Date.now() + 3_600_000)
+    await vi.advanceTimersByTimeAsync(1000)
+    sync.correctedNowMs()
+
+    expect(sync.getSyncState()).toBe("syncing")
+    expect(sync.getDeviceClock()).toBeNull()
+  })
+
   it("trusts the wall clock after sleep until the server answers", async () => {
     // Asleep for an hour: the wall clock went on, the monotonic one stood still.
     const sync = await startSync()

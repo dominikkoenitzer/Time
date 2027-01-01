@@ -120,6 +120,15 @@ export function getDeviceClock(): DeviceClock | null {
 
 /** The current moment, corrected to the server's clock. */
 export function correctedNowMs(): number {
+  // A step of the device clock counts from the first read after it, not from the watchdog's next look.
+  if (started) {
+    const jumpMs = noticeJump(false)
+    if (jumpMs > 0) {
+      stepWaiting = true
+      if (jumpMs > LARGE_STEP_MS) largeStep = true
+      queueMicrotask(tellListeners)
+    }
+  }
   return Date.now() + appliedOffsetMs
 }
 
@@ -186,8 +195,9 @@ let jumps = 0
 let coarse = true
 let lastMono = 0
 
-// A small step that still has to be measured, and when one last was.
+// A step that still has to be measured, whether it was a large one, and when one last was.
 let stepWaiting = false
+let largeStep = false
 let stepMeasuredAt = -Infinity
 
 function thresholdMs(): number {
@@ -204,7 +214,7 @@ function thresholdMs(): number {
  *
  * Returns the size of the jump, 0 for none.
  */
-function noticeJump(): number {
+function noticeJump(notify = true): number {
   const mono = performance.now()
   const offGrid = Math.abs(mono - lastMono) % COARSE_STEP_MS
   if (offGrid > 1 && offGrid < COARSE_STEP_MS - 1) coarse = false
@@ -237,7 +247,7 @@ function noticeJump(): number {
       deviceClock = null
     }
   }
-  tellListeners()
+  if (notify) tellListeners()
   return Math.abs(jumpMs)
 }
 
@@ -266,6 +276,7 @@ async function measure() {
   try {
     noticeJump()
     stepWaiting = false
+    largeStep = false
     const jumpsBefore = jumps
     const waiting = state === "syncing" || state === "failed"
     const samples: Sample[] = []
@@ -370,12 +381,10 @@ function startWatchdogs() {
     widenMargin()
     const jumpMs = noticeJump()
     if (jumpMs > 0) stepWaiting = true
+    if (jumpMs > LARGE_STEP_MS) largeStep = true
     const sinceStepMs = performance.now() - stepMeasuredAt
 
-    if (
-      stepWaiting &&
-      (jumpMs > LARGE_STEP_MS || sinceStepMs >= RETRY_AFTER_FAILURE_MS)
-    ) {
+    if (stepWaiting && (largeStep || sinceStepMs >= RETRY_AFTER_FAILURE_MS)) {
       stepMeasuredAt = performance.now()
       void measure()
     } else if (
