@@ -548,6 +548,135 @@ describe("the sync in the browser", () => {
     expect(sync.getDeviceClock()?.errorMs).toBeGreaterThanOrEqual(errorMs)
   })
 
+  it("widens the margin of an old answer when the page wakes in view", async () => {
+    const mono = performance.now.bind(performance)
+    // The device's clocks run 50 millionths slow against true time.
+    const startTrue = trueNow()
+    const startMono = performance.now()
+    const driftedNow = () =>
+      startTrue + (performance.now() - startMono) * (1 + 50e-6)
+    vi.stubGlobal("fetch", async () => Response.json({ now: driftedNow() }))
+    fineClock()
+    const sync = await startSync()
+    expect(sync.getDeviceClock()?.errorMs).toBe(0)
+
+    // Asleep for a week in view, on a device whose monotonic clock runs on in sleep: no timer ran.
+    const weekMs = 7 * 24 * 3_600_000
+    const spy = vi
+      .spyOn(performance, "now")
+      .mockImplementation(() => mono() + weekMs)
+    onTestFinished(() => spy.mockRestore())
+    vi.setSystemTime(Date.now() + weekMs)
+    // Woken on a network that holds every request open.
+    vi.stubGlobal(
+      "fetch",
+      (_url: string, init?: RequestInit) =>
+        new Promise((_resolve, reject) =>
+          init?.signal?.addEventListener("abort", () => reject(new Error()))
+        )
+    )
+    await vi.advanceTimersByTimeAsync(5000)
+    const errorMs = Math.abs(driftedNow() - sync.correctedNowMs())
+    expect(errorMs).toBeGreaterThan(30_000)
+    expect(sync.getDeviceClock()?.errorMs).toBeGreaterThanOrEqual(errorMs)
+  })
+
+  it("widens the margin of an answer a sleep in the middle of the measurement made old", async () => {
+    const mono = performance.now.bind(performance)
+    // The device's clocks run 50 millionths slow against true time.
+    const startTrue = trueNow()
+    const startMono = performance.now()
+    const driftedNow = () =>
+      startTrue + (performance.now() - startMono) * (1 + 50e-6)
+    // The first request answers at once, the second only after the sleep, the rest are lost.
+    let release = () => {}
+    let asked = 0
+    vi.stubGlobal("fetch", async () => {
+      asked++
+      if (asked === 2) await new Promise<void>((done) => (release = done))
+      if (asked > 2) throw new TypeError("Failed to fetch")
+      return Response.json({ now: driftedNow() })
+    })
+    fineClock()
+    const sync = await startSync()
+    expect(sync.getDeviceClock()?.errorMs).toBe(0)
+
+    // Asleep for a week in view, on a device whose monotonic clock runs on in sleep: no timer ran.
+    const weekMs = 7 * 24 * 3_600_000
+    const spy = vi
+      .spyOn(performance, "now")
+      .mockImplementation(() => mono() + weekMs)
+    onTestFinished(() => spy.mockRestore())
+    vi.setSystemTime(Date.now() + weekMs)
+    release()
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(asked).toBe(5)
+
+    const errorMs = Math.abs(driftedNow() - sync.correctedNowMs())
+    expect(errorMs).toBeGreaterThan(30_000)
+    expect(sync.getDeviceClock()?.errorMs).toBeGreaterThanOrEqual(errorMs)
+  })
+
+  it("does not take answers a sleep cut off from their resync for fresh ones", async () => {
+    const mono = performance.now.bind(performance)
+    // The device's clocks run 50 millionths slow against true time.
+    const startTrue = trueNow()
+    const startMono = performance.now()
+    const driftedNow = () =>
+      startTrue + (performance.now() - startMono) * (1 + 50e-6)
+    // The resync's first two requests answer at once; its third is held open until it is dropped.
+    let asked = 0
+    vi.stubGlobal("fetch", (_url: string, init?: RequestInit) => {
+      asked++
+      if (asked === 8) {
+        return new Promise((_resolve, reject) =>
+          init?.signal?.addEventListener("abort", () => reject(new Error()))
+        )
+      }
+      return Promise.resolve(Response.json({ now: driftedNow() }))
+    })
+    fineClock()
+    const sync = await startSync()
+    await vi.advanceTimersByTimeAsync(5 * 60_000 + 5000)
+    expect(asked).toBe(8)
+
+    // Asleep for a week in view, on a device whose monotonic clock runs on in sleep: no timer ran.
+    const weekMs = 7 * 24 * 3_600_000
+    const spy = vi
+      .spyOn(performance, "now")
+      .mockImplementation(() => mono() + weekMs)
+    onTestFinished(() => spy.mockRestore())
+    vi.setSystemTime(Date.now() + weekMs)
+    await vi.advanceTimersByTimeAsync(10_000)
+
+    const errorMs = Math.abs(driftedNow() - sync.correctedNowMs())
+    expect(errorMs).toBeGreaterThan(30_000)
+    expect(sync.getDeviceClock()?.errorMs).toBeGreaterThanOrEqual(errorMs)
+  })
+
+  it("keeps the caption's margin while every sync succeeds in view", async () => {
+    // The first request of each measurement answers at once, the other four take 1.5s each.
+    let asked = 0
+    vi.stubGlobal("fetch", async () => {
+      if (asked++ % 5 !== 0) await new Promise((done) => setTimeout(done, 1500))
+      return Response.json({ now: trueNow() })
+    })
+    const sync = await import("./clock-sync")
+    fineClock()
+    const margins: (number | undefined)[] = []
+    sync.subscribeDeviceClock(() =>
+      margins.push(sync.getDeviceClock()?.errorMs)
+    )
+    sync.ensureClockSync()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(sync.getDeviceClock()).toEqual({ offsetMs: 2000, errorMs: 0 })
+
+    // Two regular resyncs, all answered: no failure, no hiding, no sleep.
+    await vi.advanceTimersByTimeAsync(11 * 60_000)
+    expect(asked).toBe(15)
+    expect(margins).toEqual(margins.map(() => 0))
+  })
+
   it("measures once after the device clock is stepped", async () => {
     const sync = await startSync()
     vi.setSystemTime(Date.now() + 60_000)
@@ -752,6 +881,31 @@ describe("the sync in the browser", () => {
     await vi.advanceTimersByTimeAsync(5000)
 
     expect(told).toHaveBeenCalled()
+  })
+
+  it("takes up a device clock turned back at the next read of the time, not the next look", async () => {
+    const sync = await startSync()
+    vi.stubGlobal("fetch", () => new Promise(() => {}))
+    const told = vi.fn()
+    sync.subscribeDeviceClock(told)
+    vi.setSystemTime(Date.now() - 3_600_000)
+    await vi.advanceTimersByTimeAsync(1000)
+
+    expect(Math.abs(sync.correctedNowMs() - trueNow())).toBeLessThan(1)
+    expect(sync.getDeviceClock()?.offsetMs).toBeCloseTo(3_602_000, 0)
+    await Promise.resolve()
+    expect(told).toHaveBeenCalled()
+  })
+
+  it("stops calling the device exact at the next read after its clock is set forward", async () => {
+    const sync = await startSync()
+    vi.stubGlobal("fetch", () => new Promise(() => {}))
+    vi.setSystemTime(Date.now() + 3_600_000)
+    await vi.advanceTimersByTimeAsync(1000)
+    sync.correctedNowMs()
+
+    expect(sync.getSyncState()).toBe("syncing")
+    expect(sync.getDeviceClock()).toBeNull()
   })
 
   it("trusts the wall clock after sleep until the server answers", async () => {
@@ -1529,6 +1683,26 @@ describe("getServerTime from an NTP reply", () => {
     expect((await getServerTime()).source).toBe("http:cloudflare")
   })
 
+  it("widens the margin by the error the server reports for its own clock", async () => {
+    // Root delay 125ms and root dispersion 375ms, in 16.16 seconds: the server may be 437.5ms off.
+    reply = ntpReply()
+    reply.writeUInt32BE(0.125 * 2 ** 16, 4)
+    reply.writeUInt32BE(0.375 * 2 ** 16, 8)
+    const { getServerTime } = await import("./server-time")
+
+    const time = await getServerTime()
+    expect(time.source).toBe("ntp:time.cloudflare.com")
+    expect(time.rttMs / 2).toBeGreaterThanOrEqual(125 + 437.5)
+  })
+
+  it("falls back to HTTP when the server may be a second off itself", async () => {
+    reply = ntpReply()
+    reply.writeUInt32BE(1 * 2 ** 16, 8)
+    const { getServerTime } = await import("./server-time")
+
+    expect((await getServerTime()).source).toBe("http:cloudflare")
+  })
+
   it("stops waiting for NTP after 800ms", async () => {
     reply = null
     const { getServerTime } = await import("./server-time")
@@ -1542,14 +1716,18 @@ describe("getServerTime from an NTP reply", () => {
 
 describe("getServerTime when the NTP servers disagree", () => {
   // Per server: how far its clock is ahead of the host, and its round trip; no entry means no reply.
-  let servers: Record<string, { aheadMs: number; rttMs: number }> = {}
+  let servers: Record<
+    string,
+    { aheadMs: number; rttMs: number; rootMs?: number }
+  > = {}
   let httpAheadMs: number | null = 1500
 
-  /** An NTP reply stamped in and out at `ms`. */
-  const ntpReply = (ms: number) => {
+  /** An NTP reply stamped in and out at `ms`, from a server that may be `rootMs` off itself. */
+  const ntpReply = (ms: number, rootMs = 0) => {
     const msg = Buffer.alloc(48)
     msg[0] = 0x24
     msg[1] = 1
+    msg.writeUInt32BE((rootMs / 1000) * 2 ** 16, 8)
     for (const at of [32, 40]) {
       msg.writeUInt32BE(Math.floor(ms / 1000) + 2_208_988_800, at)
       msg.writeUInt32BE(((ms % 1000) / 1000) * 2 ** 32, at + 4)
@@ -1584,7 +1762,10 @@ describe("getServerTime when the NTP servers disagree", () => {
               if (!server) return
               // Stamped halfway through the round trip.
               setTimeout(() => {
-                const reply = ntpReply(Date.now() + server.aheadMs)
+                const reply = ntpReply(
+                  Date.now() + server.aheadMs,
+                  server.rootMs
+                )
                 setTimeout(() => onMessage(reply), server.rttMs / 2)
               }, server.rttMs / 2)
             },
@@ -1637,6 +1818,34 @@ describe("getServerTime when the NTP servers disagree", () => {
     const time = await lookUp()
     expect(time.source).toBe("uncorrected")
     expect(time.offsetMs).toBe(0)
+  })
+
+  it("serves the HTTP clock when it agrees with both of two servers that disagree", async () => {
+    // Cloudflare and Google are 60ms apart, more than their margins allow; HTTP's 100ms round trip takes in both.
+    servers = {
+      "time.cloudflare.com": { aheadMs: 1560, rttMs: 10 },
+      "time.google.com": { aheadMs: 1500, rttMs: 40 },
+    }
+    vi.stubGlobal("fetch", async () => {
+      await new Promise((done) => setTimeout(done, 50))
+      const stamp = Date.now() + 1500
+      await new Promise((done) => setTimeout(done, 50))
+      return new Response(`ts=${stamp / 1000}\n`)
+    })
+    const time = await lookUp()
+    expect(time.source).toBe("http:cloudflare")
+    expect(Math.abs(time.offsetMs - 1500)).toBeLessThanOrEqual(time.rttMs / 2)
+  })
+
+  it("gives a server that may be seconds off itself no say between two that disagree", async () => {
+    servers = {
+      "time.cloudflare.com": { aheadMs: 90_000, rttMs: 10 },
+      "time.google.com": { aheadMs: 1500, rttMs: 40 },
+      "pool.ntp.org": { aheadMs: 45_000, rttMs: 20, rootMs: 60_000 },
+    }
+    const time = await lookUp()
+    expect(time.source).toBe("ntp:time.google.com")
+    expect(time.offsetMs).toBe(1500)
   })
 
   it("does not let a quick server through on the doubt of a slow one", async () => {

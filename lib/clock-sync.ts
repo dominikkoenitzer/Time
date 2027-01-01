@@ -17,7 +17,7 @@ const RETRY_AFTER_FAILURE_MS = 30_000
 const REQUEST_TIMEOUT_MS = 10_000
 // An answer less sure than this moves the clock only when it disagrees with it by more than its own doubt.
 const DOUBT_LIMIT_MS = 500
-// The most a device clock is taken to drift, 50 millionths, once a resync has failed or an old answer is shown again.
+// The most a device clock is taken to drift, 50 millionths, once a resync has failed or the page is shown again or wakes with an old answer.
 const MAX_DRIFT = 50e-6
 
 export interface SyncSample {
@@ -84,9 +84,9 @@ let offsetChecked = false
  * caption that shows it: the offset (server minus device) and the most it can
  * be wrong by, half the winning round trip plus half the server's own to its
  * time source, plus two steps on clocks the browser rounds, plus what the
- * device may have drifted since once a resync has failed or the page is shown
- * again with an old answer. Null until one has succeeded, and null while the
- * server answers with a clock it could not check.
+ * device may have drifted since once a resync has failed, or the page is shown
+ * again or wakes with an old answer. Null until one has succeeded, and null
+ * while the server answers with a clock it could not check.
  */
 export interface DeviceClock {
   offsetMs: number
@@ -94,7 +94,7 @@ export interface DeviceClock {
 }
 
 let deviceClock: DeviceClock | null = null
-// The margin of the answer behind deviceClock, the monotonic time it came, and whether a sync has failed since.
+// The margin of the answer behind deviceClock, the monotonic time it came, and whether it ages: a sync failed or it is old.
 let answerErrorMs = 0
 let answerMono = 0
 let answerAging = false
@@ -120,11 +120,22 @@ export function getDeviceClock(): DeviceClock | null {
 
 /** The current moment, corrected to the server's clock. */
 export function correctedNowMs(): number {
+  // A step of the device clock counts from the first read after it, not from the watchdog's next look.
+  if (started) {
+    const jumpMs = noticeJump(false)
+    if (jumpMs > 0) {
+      stepWaiting = true
+      if (jumpMs > LARGE_STEP_MS) largeStep = true
+      queueMicrotask(tellListeners)
+    }
+  }
   return Date.now() + appliedOffsetMs
 }
 
 interface Sample extends SyncSample {
   errorMs: number
+  /** The monotonic time the answer came. */
+  mono: number
   /** False when the server had no time source to check its own clock. */
   checked: boolean
 }
@@ -164,9 +175,16 @@ function settle(sample: Sample) {
     ? { offsetMs: best.offsetMs, errorMs: best.errorMs }
     : null
   answerErrorMs = best.errorMs
-  answerMono = performance.now()
-  answerAging = false
+  answerMono = best.mono
+  // An answer that outlived a resync before it was settled, as across a sleep, ages from the start.
+  answerAging = isOld()
+  widenMargin()
   tellListeners()
+}
+
+/** Whether the answer is older than a resync and a look. */
+function isOld(): boolean {
+  return performance.now() - answerMono > RESYNC_AFTER_MS + WATCH_INTERVAL_MS
 }
 
 /** While no resync succeeds, the margin grows with the age of the last answer. */
@@ -186,8 +204,9 @@ let jumps = 0
 let coarse = true
 let lastMono = 0
 
-// A small step that still has to be measured, and when one last was.
+// A step that still has to be measured, whether it was a large one, and when one last was.
 let stepWaiting = false
+let largeStep = false
 let stepMeasuredAt = -Infinity
 
 function thresholdMs(): number {
@@ -204,7 +223,7 @@ function thresholdMs(): number {
  *
  * Returns the size of the jump, 0 for none.
  */
-function noticeJump(): number {
+function noticeJump(notify = true): number {
   const mono = performance.now()
   const offGrid = Math.abs(mono - lastMono) % COARSE_STEP_MS
   if (offGrid > 1 && offGrid < COARSE_STEP_MS - 1) coarse = false
@@ -237,7 +256,7 @@ function noticeJump(): number {
       deviceClock = null
     }
   }
-  tellListeners()
+  if (notify) tellListeners()
   return Math.abs(jumpMs)
 }
 
@@ -266,6 +285,7 @@ async function measure() {
   try {
     noticeJump()
     stepWaiting = false
+    largeStep = false
     const jumpsBefore = jumps
     const waiting = state === "syncing" || state === "failed"
     const samples: Sample[] = []
@@ -315,6 +335,7 @@ async function measure() {
           offsetMs: sampleOffsetMs(now, startWall, rttMs),
           rttMs,
           errorMs: rttMs / 2 + serverErrorMs,
+          mono: startMono + rttMs,
           checked: source !== "uncorrected",
         })
         const best = pickSample(samples)
@@ -366,16 +387,19 @@ function startWatchdogs() {
   lastMono = performance.now()
   baseline = Date.now() - lastMono
 
+  let lastLook = performance.now()
   window.setInterval(() => {
+    // Looks missed in view mean the page slept or froze: an old answer ages until the resync answers.
+    const missed = performance.now() - lastLook > 2 * WATCH_INTERVAL_MS
+    lastLook = performance.now()
+    if (missed && isOld()) answerAging = true
     widenMargin()
     const jumpMs = noticeJump()
     if (jumpMs > 0) stepWaiting = true
+    if (jumpMs > LARGE_STEP_MS) largeStep = true
     const sinceStepMs = performance.now() - stepMeasuredAt
 
-    if (
-      stepWaiting &&
-      (jumpMs > LARGE_STEP_MS || sinceStepMs >= RETRY_AFTER_FAILURE_MS)
-    ) {
+    if (stepWaiting && (largeStep || sinceStepMs >= RETRY_AFTER_FAILURE_MS)) {
       stepMeasuredAt = performance.now()
       void measure()
     } else if (

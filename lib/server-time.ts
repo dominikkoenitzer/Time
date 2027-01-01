@@ -47,7 +47,7 @@ export interface ServerTime {
   now: number
   /** How far the host clock is from true time (negative = host is ahead). */
   offsetMs: number
-  /** Round-trip to the time source for the winning measurement, widened by the host's possible drift once a later lookup failed. */
+  /** Round-trip to the time source for the winning measurement, widened by twice the error an NTP server reports for its own clock, and by the host's possible drift once a later lookup failed. */
   rttMs: number
   /** Where the offset came from: `ntp:<host>`, `http:cloudflare`, or `uncorrected`. */
   source: string
@@ -68,6 +68,9 @@ let inFlight: Promise<Offset> | null = null
 
 // The 32-bit seconds of an NTP timestamp start again every 136 years, next in February 2036.
 const NTP_ERA_MS = 2 ** 32 * 1000
+
+// A server this unsure of its own clock would agree with every other answer, so its reply is not used.
+const ROOT_ERROR_LIMIT_MS = 1000
 
 /** Read a 64-bit NTP timestamp (seconds + 32-bit fraction) as Unix ms, in the era nearest `nearMs`. */
 function readNtpTimestamp(buf: Buffer, offset: number, nearMs: number): number {
@@ -142,12 +145,25 @@ function queryNtp(host: string): Promise<Offset> {
         )
         return
       }
+      // The server's own error against its reference, root delay / 2 + root dispersion, in 16.16 seconds.
+      const rootMs =
+        ((msg.readUInt32BE(4) / 2 + msg.readUInt32BE(8)) * 1000) / 2 ** 16
+      if (rootMs >= ROOT_ERROR_LIMIT_MS) {
+        finish(() =>
+          reject(
+            new Error(
+              `unsure NTP reply (${host}): ${Math.round(rootMs)} ms off at worst`
+            )
+          )
+        )
+        return
+      }
       const t2 = readNtpTimestamp(msg, 32, t4) // server receive
       const t3 = readNtpTimestamp(msg, 40, t4) // server transmit
       finish(() =>
         resolve({
           offsetMs: (t2 - t1 + (t3 - t4)) / 2,
-          rttMs: t4 - t1 - (t3 - t2),
+          rttMs: t4 - t1 - (t3 - t2) + 2 * rootMs,
           at: t4,
           mono,
           source: `ntp:${host}`,
@@ -240,7 +256,8 @@ function askNtpServers(): Promise<Offset[]> {
 /**
  * Best available offset from the NTP servers that answer. One answer alone is
  * taken; of several, those that agree with the most others count, and when none
- * agree, the HTTP clock breaks the tie. With no NTP answer, HTTP alone.
+ * agree, the HTTP clock breaks the tie, and stands itself when it agrees with
+ * more than one of them. With no NTP answer, HTTP alone.
  */
 async function measureOffset(): Promise<Offset | null> {
   const ntp = await askNtpServers()
@@ -259,7 +276,9 @@ async function measureOffset(): Promise<Offset | null> {
   }
   if (ntp.length === 0) return http
   const backed = ntp.filter((a) => agree(a, http))
-  return backed.length > 0 ? quickest(backed) : null
+  // HTTP agreeing with more than one of the answers that disagree does not say which is right, so its own answer stands.
+  if (backed.length > 1) return http
+  return backed.length === 1 ? backed[0] : null
 }
 
 /** Whether the host clock was stepped since a measurement: wall and monotonic time no longer moved together. */
