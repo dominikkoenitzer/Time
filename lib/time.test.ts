@@ -654,6 +654,29 @@ describe("the sync in the browser", () => {
     expect(sync.getDeviceClock()?.errorMs).toBeGreaterThanOrEqual(errorMs)
   })
 
+  it("keeps the caption's margin while every sync succeeds in view", async () => {
+    // The first request of each measurement answers at once, the other four take 1.5s each.
+    let asked = 0
+    vi.stubGlobal("fetch", async () => {
+      if (asked++ % 5 !== 0) await new Promise((done) => setTimeout(done, 1500))
+      return Response.json({ now: trueNow() })
+    })
+    const sync = await import("./clock-sync")
+    fineClock()
+    const margins: (number | undefined)[] = []
+    sync.subscribeDeviceClock(() =>
+      margins.push(sync.getDeviceClock()?.errorMs)
+    )
+    sync.ensureClockSync()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(sync.getDeviceClock()).toEqual({ offsetMs: 2000, errorMs: 0 })
+
+    // Two regular resyncs, all answered: no failure, no hiding, no sleep.
+    await vi.advanceTimersByTimeAsync(11 * 60_000)
+    expect(asked).toBe(15)
+    expect(margins).toEqual(margins.map(() => 0))
+  })
+
   it("measures once after the device clock is stepped", async () => {
     const sync = await startSync()
     vi.setSystemTime(Date.now() + 60_000)

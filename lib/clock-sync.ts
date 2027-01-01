@@ -17,7 +17,7 @@ const RETRY_AFTER_FAILURE_MS = 30_000
 const REQUEST_TIMEOUT_MS = 10_000
 // An answer less sure than this moves the clock only when it disagrees with it by more than its own doubt.
 const DOUBT_LIMIT_MS = 500
-// The most a device clock is taken to drift, 50 millionths, once a resync has failed or an old answer is shown again or outlives a resync.
+// The most a device clock is taken to drift, 50 millionths, once a resync has failed or the page is shown again or wakes with an old answer.
 const MAX_DRIFT = 50e-6
 
 export interface SyncSample {
@@ -176,17 +176,21 @@ function settle(sample: Sample) {
     : null
   answerErrorMs = best.errorMs
   answerMono = best.mono
-  answerAging = false
+  // An answer that outlived a resync before it was settled, as across a sleep, ages from the start.
+  answerAging = isOld()
   widenMargin()
   tellListeners()
 }
 
-/** While no resync succeeds, or once the answer outlived a resync and a look, the margin grows with its age. */
+/** Whether the answer is older than a resync and a look. */
+function isOld(): boolean {
+  return performance.now() - answerMono > RESYNC_AFTER_MS + WATCH_INTERVAL_MS
+}
+
+/** While no resync succeeds, the margin grows with the age of the last answer. */
 function widenMargin() {
-  if (!deviceClock) return
-  const ageMs = performance.now() - answerMono
-  if (!answerAging && ageMs <= RESYNC_AFTER_MS + WATCH_INTERVAL_MS) return
-  const errorMs = answerErrorMs + MAX_DRIFT * ageMs
+  if (!answerAging || !deviceClock) return
+  const errorMs = answerErrorMs + MAX_DRIFT * (performance.now() - answerMono)
   if (errorMs === deviceClock.errorMs) return
   deviceClock = { ...deviceClock, errorMs }
   tellListeners()
@@ -383,7 +387,12 @@ function startWatchdogs() {
   lastMono = performance.now()
   baseline = Date.now() - lastMono
 
+  let lastLook = performance.now()
   window.setInterval(() => {
+    // Looks missed in view mean the page slept or froze: an old answer ages until the resync answers.
+    const missed = performance.now() - lastLook > 2 * WATCH_INTERVAL_MS
+    lastLook = performance.now()
+    if (missed && isOld()) answerAging = true
     widenMargin()
     const jumpMs = noticeJump()
     if (jumpMs > 0) stepWaiting = true
