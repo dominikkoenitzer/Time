@@ -10,8 +10,8 @@ import {
 
 /**
  * The current server-corrected time, ticking at the beginning of every
- * second. Returns null until mounted so server and client HTML never
- * disagree.
+ * second, and at once when a frozen page comes back. Returns null until
+ * mounted so server and client HTML never disagree.
  */
 export function useNow(): Date | null {
   const [now, setNow] = React.useState<Date | null>(null)
@@ -31,7 +31,7 @@ export function useNow(): Date | null {
 
     tick()
     // A new offset moves the face at once, not at the tick timed by the old one.
-    const unsubscribe = subscribeDeviceClock(() => {
+    const redraw = () => {
       window.clearTimeout(timeout)
       const earlyMs = shownSecond * 1000 - correctedNowMs()
       // Set back to just before the second on the face: it stays, or the one before would flash up again.
@@ -40,11 +40,17 @@ export function useNow(): Date | null {
       } else {
         tick()
       }
-    })
+    }
+    const unsubscribe = subscribeDeviceClock(redraw)
+    // Timers stand still while a page is frozen or the machine sleeps, so the old second would stay on the face.
+    document.addEventListener("visibilitychange", redraw)
+    window.addEventListener("pageshow", redraw)
 
     return () => {
       window.clearTimeout(timeout)
       unsubscribe()
+      document.removeEventListener("visibilitychange", redraw)
+      window.removeEventListener("pageshow", redraw)
     }
   }, [])
 

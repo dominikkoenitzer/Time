@@ -109,4 +109,14 @@ describe("the colons on the clock face", () => {
     await vi.advanceTimersByTimeAsync(5000)
     expect(pauses().map((pause) => pause.currentTime)).toEqual([980, 980])
   })
+
+  it("are back in step within a second of waking", async () => {
+    await showClock()
+    await vi.advanceTimersByTimeAsync(620)
+
+    // Asleep, the wall clock goes on while timers and animations stand still.
+    vi.setSystemTime(Date.UTC(2026, 0, 1, 14, 0, 0, 0))
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(pauses().map((pause) => pause.currentTime)).toEqual([250, 250])
+  })
 })

@@ -56,7 +56,7 @@ const DARK_AT = 0.9
 
 /** Re-seeding the loop every tick would itself be a stutter; a frame is the tolerance. */
 const DRIFT_TOLERANCE_MS = 16
-const RESYNC_EVERY_MS = 5000
+const RESYNC_EVERY_MS = 1000
 
 const layoutEffect =
   typeof window === "undefined" ? React.useEffect : React.useLayoutEffect
