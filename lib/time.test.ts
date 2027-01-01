@@ -548,6 +548,112 @@ describe("the sync in the browser", () => {
     expect(sync.getDeviceClock()?.errorMs).toBeGreaterThanOrEqual(errorMs)
   })
 
+  it("widens the margin of an old answer when the page wakes in view", async () => {
+    const mono = performance.now.bind(performance)
+    // The device's clocks run 50 millionths slow against true time.
+    const startTrue = trueNow()
+    const startMono = performance.now()
+    const driftedNow = () =>
+      startTrue + (performance.now() - startMono) * (1 + 50e-6)
+    vi.stubGlobal("fetch", async () => Response.json({ now: driftedNow() }))
+    fineClock()
+    const sync = await startSync()
+    expect(sync.getDeviceClock()?.errorMs).toBe(0)
+
+    // Asleep for a week in view, on a device whose monotonic clock runs on in sleep: no timer ran.
+    const weekMs = 7 * 24 * 3_600_000
+    const spy = vi
+      .spyOn(performance, "now")
+      .mockImplementation(() => mono() + weekMs)
+    onTestFinished(() => spy.mockRestore())
+    vi.setSystemTime(Date.now() + weekMs)
+    // Woken on a network that holds every request open.
+    vi.stubGlobal(
+      "fetch",
+      (_url: string, init?: RequestInit) =>
+        new Promise((_resolve, reject) =>
+          init?.signal?.addEventListener("abort", () => reject(new Error()))
+        )
+    )
+    await vi.advanceTimersByTimeAsync(5000)
+    const errorMs = Math.abs(driftedNow() - sync.correctedNowMs())
+    expect(errorMs).toBeGreaterThan(30_000)
+    expect(sync.getDeviceClock()?.errorMs).toBeGreaterThanOrEqual(errorMs)
+  })
+
+  it("widens the margin of an answer a sleep in the middle of the measurement made old", async () => {
+    const mono = performance.now.bind(performance)
+    // The device's clocks run 50 millionths slow against true time.
+    const startTrue = trueNow()
+    const startMono = performance.now()
+    const driftedNow = () =>
+      startTrue + (performance.now() - startMono) * (1 + 50e-6)
+    // The first request answers at once, the second only after the sleep, the rest are lost.
+    let release = () => {}
+    let asked = 0
+    vi.stubGlobal("fetch", async () => {
+      asked++
+      if (asked === 2) await new Promise<void>((done) => (release = done))
+      if (asked > 2) throw new TypeError("Failed to fetch")
+      return Response.json({ now: driftedNow() })
+    })
+    fineClock()
+    const sync = await startSync()
+    expect(sync.getDeviceClock()?.errorMs).toBe(0)
+
+    // Asleep for a week in view, on a device whose monotonic clock runs on in sleep: no timer ran.
+    const weekMs = 7 * 24 * 3_600_000
+    const spy = vi
+      .spyOn(performance, "now")
+      .mockImplementation(() => mono() + weekMs)
+    onTestFinished(() => spy.mockRestore())
+    vi.setSystemTime(Date.now() + weekMs)
+    release()
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(asked).toBe(5)
+
+    const errorMs = Math.abs(driftedNow() - sync.correctedNowMs())
+    expect(errorMs).toBeGreaterThan(30_000)
+    expect(sync.getDeviceClock()?.errorMs).toBeGreaterThanOrEqual(errorMs)
+  })
+
+  it("does not take answers a sleep cut off from their resync for fresh ones", async () => {
+    const mono = performance.now.bind(performance)
+    // The device's clocks run 50 millionths slow against true time.
+    const startTrue = trueNow()
+    const startMono = performance.now()
+    const driftedNow = () =>
+      startTrue + (performance.now() - startMono) * (1 + 50e-6)
+    // The resync's first two requests answer at once; its third is held open until it is dropped.
+    let asked = 0
+    vi.stubGlobal("fetch", (_url: string, init?: RequestInit) => {
+      asked++
+      if (asked === 8) {
+        return new Promise((_resolve, reject) =>
+          init?.signal?.addEventListener("abort", () => reject(new Error()))
+        )
+      }
+      return Promise.resolve(Response.json({ now: driftedNow() }))
+    })
+    fineClock()
+    const sync = await startSync()
+    await vi.advanceTimersByTimeAsync(5 * 60_000 + 5000)
+    expect(asked).toBe(8)
+
+    // Asleep for a week in view, on a device whose monotonic clock runs on in sleep: no timer ran.
+    const weekMs = 7 * 24 * 3_600_000
+    const spy = vi
+      .spyOn(performance, "now")
+      .mockImplementation(() => mono() + weekMs)
+    onTestFinished(() => spy.mockRestore())
+    vi.setSystemTime(Date.now() + weekMs)
+    await vi.advanceTimersByTimeAsync(10_000)
+
+    const errorMs = Math.abs(driftedNow() - sync.correctedNowMs())
+    expect(errorMs).toBeGreaterThan(30_000)
+    expect(sync.getDeviceClock()?.errorMs).toBeGreaterThanOrEqual(errorMs)
+  })
+
   it("measures once after the device clock is stepped", async () => {
     const sync = await startSync()
     vi.setSystemTime(Date.now() + 60_000)

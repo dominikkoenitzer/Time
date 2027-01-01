@@ -17,7 +17,7 @@ const RETRY_AFTER_FAILURE_MS = 30_000
 const REQUEST_TIMEOUT_MS = 10_000
 // An answer less sure than this moves the clock only when it disagrees with it by more than its own doubt.
 const DOUBT_LIMIT_MS = 500
-// The most a device clock is taken to drift, 50 millionths, once a resync has failed or an old answer is shown again.
+// The most a device clock is taken to drift, 50 millionths, once a resync has failed or an old answer is shown again or outlives a resync.
 const MAX_DRIFT = 50e-6
 
 export interface SyncSample {
@@ -84,9 +84,9 @@ let offsetChecked = false
  * caption that shows it: the offset (server minus device) and the most it can
  * be wrong by, half the winning round trip plus half the server's own to its
  * time source, plus two steps on clocks the browser rounds, plus what the
- * device may have drifted since once a resync has failed or the page is shown
- * again with an old answer. Null until one has succeeded, and null while the
- * server answers with a clock it could not check.
+ * device may have drifted since once a resync has failed, or the page is shown
+ * again or wakes with an old answer. Null until one has succeeded, and null
+ * while the server answers with a clock it could not check.
  */
 export interface DeviceClock {
   offsetMs: number
@@ -94,7 +94,7 @@ export interface DeviceClock {
 }
 
 let deviceClock: DeviceClock | null = null
-// The margin of the answer behind deviceClock, the monotonic time it came, and whether a sync has failed since.
+// The margin of the answer behind deviceClock, the monotonic time it came, and whether it ages: a sync failed or it is old.
 let answerErrorMs = 0
 let answerMono = 0
 let answerAging = false
@@ -134,6 +134,8 @@ export function correctedNowMs(): number {
 
 interface Sample extends SyncSample {
   errorMs: number
+  /** The monotonic time the answer came. */
+  mono: number
   /** False when the server had no time source to check its own clock. */
   checked: boolean
 }
@@ -173,15 +175,18 @@ function settle(sample: Sample) {
     ? { offsetMs: best.offsetMs, errorMs: best.errorMs }
     : null
   answerErrorMs = best.errorMs
-  answerMono = performance.now()
+  answerMono = best.mono
   answerAging = false
+  widenMargin()
   tellListeners()
 }
 
-/** While no resync succeeds, the margin grows with the age of the last answer. */
+/** While no resync succeeds, or once the answer outlived a resync and a look, the margin grows with its age. */
 function widenMargin() {
-  if (!answerAging || !deviceClock) return
-  const errorMs = answerErrorMs + MAX_DRIFT * (performance.now() - answerMono)
+  if (!deviceClock) return
+  const ageMs = performance.now() - answerMono
+  if (!answerAging && ageMs <= RESYNC_AFTER_MS + WATCH_INTERVAL_MS) return
+  const errorMs = answerErrorMs + MAX_DRIFT * ageMs
   if (errorMs === deviceClock.errorMs) return
   deviceClock = { ...deviceClock, errorMs }
   tellListeners()
@@ -326,6 +331,7 @@ async function measure() {
           offsetMs: sampleOffsetMs(now, startWall, rttMs),
           rttMs,
           errorMs: rttMs / 2 + serverErrorMs,
+          mono: startMono + rttMs,
           checked: source !== "uncorrected",
         })
         const best = pickSample(samples)
