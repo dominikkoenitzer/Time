@@ -69,6 +69,9 @@ let inFlight: Promise<Offset> | null = null
 // The 32-bit seconds of an NTP timestamp start again every 136 years, next in February 2036.
 const NTP_ERA_MS = 2 ** 32 * 1000
 
+// A server this unsure of its own clock would agree with every other answer, so its reply is not used.
+const ROOT_ERROR_LIMIT_MS = 1000
+
 /** Read a 64-bit NTP timestamp (seconds + 32-bit fraction) as Unix ms, in the era nearest `nearMs`. */
 function readNtpTimestamp(buf: Buffer, offset: number, nearMs: number): number {
   const seconds = buf.readUInt32BE(offset)
@@ -142,11 +145,21 @@ function queryNtp(host: string): Promise<Offset> {
         )
         return
       }
-      const t2 = readNtpTimestamp(msg, 32, t4) // server receive
-      const t3 = readNtpTimestamp(msg, 40, t4) // server transmit
       // The server's own error against its reference, root delay / 2 + root dispersion, in 16.16 seconds.
       const rootMs =
         ((msg.readUInt32BE(4) / 2 + msg.readUInt32BE(8)) * 1000) / 2 ** 16
+      if (rootMs >= ROOT_ERROR_LIMIT_MS) {
+        finish(() =>
+          reject(
+            new Error(
+              `unsure NTP reply (${host}): ${Math.round(rootMs)} ms off at worst`
+            )
+          )
+        )
+        return
+      }
+      const t2 = readNtpTimestamp(msg, 32, t4) // server receive
+      const t3 = readNtpTimestamp(msg, 40, t4) // server transmit
       finish(() =>
         resolve({
           offsetMs: (t2 - t1 + (t3 - t4)) / 2,

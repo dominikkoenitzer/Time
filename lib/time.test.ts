@@ -1695,6 +1695,14 @@ describe("getServerTime from an NTP reply", () => {
     expect(time.rttMs / 2).toBeGreaterThanOrEqual(125 + 437.5)
   })
 
+  it("falls back to HTTP when the server may be a second off itself", async () => {
+    reply = ntpReply()
+    reply.writeUInt32BE(1 * 2 ** 16, 8)
+    const { getServerTime } = await import("./server-time")
+
+    expect((await getServerTime()).source).toBe("http:cloudflare")
+  })
+
   it("stops waiting for NTP after 800ms", async () => {
     reply = null
     const { getServerTime } = await import("./server-time")
@@ -1708,14 +1716,18 @@ describe("getServerTime from an NTP reply", () => {
 
 describe("getServerTime when the NTP servers disagree", () => {
   // Per server: how far its clock is ahead of the host, and its round trip; no entry means no reply.
-  let servers: Record<string, { aheadMs: number; rttMs: number }> = {}
+  let servers: Record<
+    string,
+    { aheadMs: number; rttMs: number; rootMs?: number }
+  > = {}
   let httpAheadMs: number | null = 1500
 
-  /** An NTP reply stamped in and out at `ms`. */
-  const ntpReply = (ms: number) => {
+  /** An NTP reply stamped in and out at `ms`, from a server that may be `rootMs` off itself. */
+  const ntpReply = (ms: number, rootMs = 0) => {
     const msg = Buffer.alloc(48)
     msg[0] = 0x24
     msg[1] = 1
+    msg.writeUInt32BE((rootMs / 1000) * 2 ** 16, 8)
     for (const at of [32, 40]) {
       msg.writeUInt32BE(Math.floor(ms / 1000) + 2_208_988_800, at)
       msg.writeUInt32BE(((ms % 1000) / 1000) * 2 ** 32, at + 4)
@@ -1750,7 +1762,10 @@ describe("getServerTime when the NTP servers disagree", () => {
               if (!server) return
               // Stamped halfway through the round trip.
               setTimeout(() => {
-                const reply = ntpReply(Date.now() + server.aheadMs)
+                const reply = ntpReply(
+                  Date.now() + server.aheadMs,
+                  server.rootMs
+                )
                 setTimeout(() => onMessage(reply), server.rttMs / 2)
               }, server.rttMs / 2)
             },
@@ -1820,6 +1835,17 @@ describe("getServerTime when the NTP servers disagree", () => {
     const time = await lookUp()
     expect(time.source).toBe("http:cloudflare")
     expect(Math.abs(time.offsetMs - 1500)).toBeLessThanOrEqual(time.rttMs / 2)
+  })
+
+  it("gives a server that may be seconds off itself no say between two that disagree", async () => {
+    servers = {
+      "time.cloudflare.com": { aheadMs: 90_000, rttMs: 10 },
+      "time.google.com": { aheadMs: 1500, rttMs: 40 },
+      "pool.ntp.org": { aheadMs: 45_000, rttMs: 20, rootMs: 60_000 },
+    }
+    const time = await lookUp()
+    expect(time.source).toBe("ntp:time.google.com")
+    expect(time.offsetMs).toBe(1500)
   })
 
   it("does not let a quick server through on the doubt of a slow one", async () => {
