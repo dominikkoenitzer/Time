@@ -1660,6 +1660,18 @@ describe("getServerTime from an NTP reply", () => {
     expect((await getServerTime()).source).toBe("http:cloudflare")
   })
 
+  it("widens the margin by the error the server reports for its own clock", async () => {
+    // Root delay 125ms and root dispersion 375ms, in 16.16 seconds: the server may be 437.5ms off.
+    reply = ntpReply()
+    reply.writeUInt32BE(0.125 * 2 ** 16, 4)
+    reply.writeUInt32BE(0.375 * 2 ** 16, 8)
+    const { getServerTime } = await import("./server-time")
+
+    const time = await getServerTime()
+    expect(time.source).toBe("ntp:time.cloudflare.com")
+    expect(time.rttMs / 2).toBeGreaterThanOrEqual(125 + 437.5)
+  })
+
   it("stops waiting for NTP after 800ms", async () => {
     reply = null
     const { getServerTime } = await import("./server-time")

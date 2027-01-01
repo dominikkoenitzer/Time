@@ -47,7 +47,7 @@ export interface ServerTime {
   now: number
   /** How far the host clock is from true time (negative = host is ahead). */
   offsetMs: number
-  /** Round-trip to the time source for the winning measurement, widened by the host's possible drift once a later lookup failed. */
+  /** Round-trip to the time source for the winning measurement, widened by twice the error an NTP server reports for its own clock, and by the host's possible drift once a later lookup failed. */
   rttMs: number
   /** Where the offset came from: `ntp:<host>`, `http:cloudflare`, or `uncorrected`. */
   source: string
@@ -144,10 +144,13 @@ function queryNtp(host: string): Promise<Offset> {
       }
       const t2 = readNtpTimestamp(msg, 32, t4) // server receive
       const t3 = readNtpTimestamp(msg, 40, t4) // server transmit
+      // The server's own error against its reference, root delay / 2 + root dispersion, in 16.16 seconds.
+      const rootMs =
+        ((msg.readUInt32BE(4) / 2 + msg.readUInt32BE(8)) * 1000) / 2 ** 16
       finish(() =>
         resolve({
           offsetMs: (t2 - t1 + (t3 - t4)) / 2,
-          rttMs: t4 - t1 - (t3 - t2),
+          rttMs: t4 - t1 - (t3 - t2) + 2 * rootMs,
           at: t4,
           mono,
           source: `ntp:${host}`,
