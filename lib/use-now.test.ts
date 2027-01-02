@@ -29,11 +29,16 @@ vi.mock("@/lib/clock-sync", () => ({
 
 describe("useNow", () => {
   const shown: number[] = []
+  let page = new EventTarget()
 
   beforeEach(() => {
     vi.useFakeTimers()
     vi.setSystemTime(Date.UTC(2026, 0, 1, 12, 0, 0, 100))
     vi.stubGlobal("window", globalThis)
+    page = new EventTarget()
+    vi.stubGlobal("document", page)
+    vi.stubGlobal("addEventListener", page.addEventListener.bind(page))
+    vi.stubGlobal("removeEventListener", page.removeEventListener.bind(page))
     shown.length = 0
     hook.setNow = (now) => shown.push(now.getTime())
     hook.ensureClockSync = vi.fn()
@@ -127,7 +132,26 @@ describe("useNow", () => {
     useNow()
     hook.cleanup()
     vi.advanceTimersByTime(5000)
+    page.dispatchEvent(new Event("visibilitychange"))
+    page.dispatchEvent(new Event("pageshow"))
 
     expect(shown).toHaveLength(1)
   })
+
+  // Setting the clock without running the timers is what a frozen page wakes up to.
+  it.each(["visibilitychange", "pageshow"])(
+    "shows the right time at once on %s, with one timer",
+    (event) => {
+      useNow()
+      vi.setSystemTime(Date.UTC(2026, 0, 1, 12, 30, 0, 100))
+      page.dispatchEvent(new Event(event))
+
+      expect(shown.at(-1)).toBe(Date.UTC(2026, 0, 1, 12, 30, 5, 350))
+      expect(vi.getTimerCount()).toBe(1)
+
+      vi.advanceTimersByTime(650)
+      expect(shown).toHaveLength(3)
+      expect(shown.at(-1)).toBe(Date.UTC(2026, 0, 1, 12, 30, 6))
+    }
+  )
 })
